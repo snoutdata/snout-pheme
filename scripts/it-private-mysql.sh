@@ -88,7 +88,7 @@ create procedure writes(in rounds int) begin
 SQL
 docker exec "$run-pg" psql -qX -v ON_ERROR_STOP=1 -U postgres -c "create role owner login createrole" -c "alter database postgres owner to owner"
 [ "$(pg -c "select rolsuper from pg_roles where rolname = current_user")" = f ] || fail "the project's owner is a superuser"
-# The program's login, made as PRIVATE-MYSQL.md says, by the owner: no more than it needs.
+# The program's login, made by the owner, not a superuser: no more than it needs.
 pg <<'SQL'
 create role copy login password 'copypw';
 grant connect on database postgres to copy;

@@ -183,9 +183,6 @@ above. What is not in the file is off: there is no core, no stored log and no AP
 - Only this way may the MySQL be at a private address, and only at the host and port in the file. The destination
   has to be at a public one.
 
-[Run Pheme next to your private MySQL](./PRIVATE-MYSQL.md) is the guide: what MySQL and the project need, the
-settings file, how to start it and how to see how it goes.
-
 ## Building it
 
 The images and `scripts/dev.sh` need Docker and nothing else.
