@@ -271,7 +271,7 @@ impl NodeCopy {
 	/// End the snapshot's transaction.
 	/// The listed tables as of this snapshot: those to copy, those not on the node (skipped: nothing to copy, and
 	/// no `done` row is written for them), and those on it but not in the stream's publication, whose changes
-	/// after the snapshot would not be read (the copy must wait for the agent to add them).
+	/// after the snapshot would not be read (the copy must wait for them to be added).
 	/// Asked inside the snapshot, so it is the publication as of the snapshot itself.
 	pub async fn sort_tables(
 		&self,

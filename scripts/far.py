@@ -1,4 +1,4 @@
-"""A TCP proxy to 127.0.0.1:<port> that holds everything <ms> each way, for it-agent.sh: distance, not bandwidth.
+"""A TCP proxy to 127.0.0.1:<port> that holds everything <ms> each way, for it-private-mysql.sh: distance, not bandwidth.
 Prints its own port."""
 import asyncio
 import sys

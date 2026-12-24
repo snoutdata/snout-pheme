@@ -3,7 +3,7 @@
 //!
 //! - **Checked first:** `binlog_format = ROW` and `binlog_row_image = FULL`, the database is in the
 //!   binlog, every table has a primary key (or a unique key of NOT NULL columns, `Table::unique`), a character set the events can carry and no foreign key
-//!   that changes its rows by itself (MySQL does not write those changes; `snout-pheme-agent` sees its target and has it make them, `foreign.rs`). Otherwise the source stops
+//!   that changes its rows by itself (MySQL does not write those changes; started from a settings file it sees its target, and has it make them, `foreign.rs`). Otherwise the source stops
 //!   with a sentence.
 //! - **Where it starts:** `GET /v1/sources/{id}/position`. None is a first copy: a second connection
 //!   holds the tables' read lock (`FLUSH TABLES … WITH READ LOCK`, or `LOCK TABLES … READ` where that is
@@ -41,14 +41,14 @@ use serde_json::{Map, Value as Json};
 
 use crate::api_types::{ChildState, ConnectorSpec, SourceEvents};
 use crate::connect::address;
-use crate::connect::agent::Private;
 use crate::connect::deliver::Backoff;
 use crate::connect::foreign::{Foreign, ForeignKey, Rule, same_keys};
 use crate::connect::home::{Home, Link};
 use crate::connect::mysql_statement::{self, Change, Statement, Step, Where};
 use crate::connect::mysql_value::{Column, Misfit, binlog_to_json, to_json};
 use crate::connect::parse;
-use crate::connect::place::{AGENT_COPY_AGAIN, Target, dies_at};
+use crate::connect::place::{PLACE_COPY_AGAIN, Target, dies_at};
+use crate::connect::settings::Private;
 use crate::connect::source_link::LinkError;
 use crate::event::{Event, Op, Position, Source, now_micros, rfc3339_micros};
 
@@ -141,10 +141,10 @@ pub struct BinlogPosition {
 	/// How far an unfinished first copy is, where the place is kept with the rows.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub copied: Option<Copied>,
-	/// `snout-pheme-agent`: from which database into which schema. Another one is another source.
+	/// From a settings file: from which database into which schema. Another one is another source.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub route: Option<Route>,
-	/// `snout-pheme-agent`: the tables' foreign keys that change rows by themselves, as the target makes them too.
+	/// From a settings file: the tables' foreign keys that change rows by themselves, as the target makes them too.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub keys: Vec<ForeignKey>,
 	/// The tables the target's foreign keys tie to each other (`foreign.rs`): empty before the first copy.
@@ -247,15 +247,15 @@ impl From<LinkError> for Stop {
 /// What a person has to do when a table's history can no longer be followed.
 const COPY_AGAIN: &str = "Its changes can no longer be followed from here; remove this source and add it again for a new first copy.";
 
-/// A sentence as `snout-pheme-agent` says it: its customer has no source to remove, and copies again another way.
-fn for_agent(why: &str) -> String {
+/// A sentence as a copy started from a settings file says it: there is no source to remove, and it is made again another way.
+fn for_settings_file(why: &str) -> String {
 	why.replace(
 		"remove this source and add it again for a new first copy",
-		AGENT_COPY_AGAIN,
+		PLACE_COPY_AGAIN,
 	)
 	.replace(
 		"Remove this source and add it again for a new one",
-		&format!("To begin it again, {AGENT_COPY_AGAIN}"),
+		&format!("To begin it again, {PLACE_COPY_AGAIN}"),
 	)
 }
 
@@ -694,7 +694,7 @@ pub struct MySqlSource {
 	settings: Settings,
 	secret: Secret,
 	home: Home,
-	/// Only `snout-pheme-agent` has one: where its MySQL may be, a private address too.
+	/// Only a source from a settings file has one: where its MySQL may be, a private address too.
 	private: Option<Private>,
 	/// The authority that signed MySQL's certificate, as PEM; without it, the public ones.
 	ca: Option<Vec<u8>>,
@@ -731,8 +731,8 @@ impl MySqlSource {
 		})
 	}
 
-	/// In the customer's own network (`agent.rs`): its one private address, and its place kept in the project.
-	pub fn inside(
+	/// From a settings file (`settings.rs`): its one private address, and its place kept in the project.
+	pub fn from_file(
 		spec: &ConnectorSpec,
 		target: Target,
 		private: Private,
@@ -740,7 +740,7 @@ impl MySqlSource {
 	) -> Result<MySqlSource, String> {
 		let source = MySqlSource::new(spec, Home::Place(Box::new(target)))?;
 		if source.settings.tls.as_deref() == Some("disable") {
-			return Err("this program speaks to MySQL over TLS only".to_string());
+			return Err("a settings file's MySQL is spoken to over TLS only".to_string());
 		}
 		Ok(MySqlSource {
 			private: Some(private),
@@ -772,7 +772,7 @@ impl MySqlSource {
 				}
 				Stop::Stopped(e) => {
 					let e = match self.home {
-						Home::Place(_) => for_agent(&e),
+						Home::Place(_) => for_settings_file(&e),
 						Home::Core(_) => e,
 					};
 					tracing::error!(connector = %self.id, error = %e, "the MySQL source stopped");
@@ -1103,7 +1103,7 @@ impl MySqlSource {
 			.collect();
 		let (key, unique) = key_of(&format!("{database}.{name}"), &columns, &parts, before)
 			.map_err(Stop::Stopped)?;
-		// `snout-pheme-agent` sees the target, and has it make the same changes (`foreign.rs`).
+		// Started from a settings file it sees the target, and has it make the same changes (`foreign.rs`).
 		if matches!(self.home, Home::Place(_)) {
 			return Ok(Table {
 				columns,
@@ -2039,7 +2039,7 @@ fn place_of(here: &BinlogPosition, pos: u32) -> Result<u64, Stop> {
 fn keys_changed() -> String {
 	"the MySQL tables' foreign keys that change rows by themselves (ON DELETE or ON UPDATE CASCADE, SET NULL) are not the ones this copy began with, \
 	 and the binlog does not say which rows they changed. The copy has to be made again: empty the tables in the project, delete this source's row in \
-	 pheme_agent.place, and start this program again"
+	 pheme.place, and start this program again"
 		.to_string()
 }
 
@@ -2077,7 +2077,7 @@ fn left_behind(
 		Some(k) => Err(Stop::Stopped(format!(
 			"a row of {table} was changed or deleted with foreign_key_checks = 0, so MySQL left the rows of {} that point to it as they were. \
 			 The project's foreign key cannot do the same. The copy has to be made again: empty the tables in the project, delete this source's row in \
-			 pheme_agent.place, and start this program again",
+			 pheme.place, and start this program again",
 			k.child
 		))),
 	}
@@ -2524,17 +2524,39 @@ mod tests {
 		}
 	}
 
+	/// As a pod starts it, from the environment: a private MySQL is refused, whatever its settings say.
+	#[tokio::test]
+	async fn no_private_address_from_the_environment() {
+		if std::env::var_os("PHEME_TEST_PRIVATE_DESTINATIONS").is_some() {
+			return;
+		}
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let spec: ConnectorSpec = serde_json::from_value(serde_json::json!({
+			"id": "s", "kind": "mysql", "role": "source", "pipeline": "p",
+			"settings": { "host": "127.0.0.1", "port": listener.local_addr().unwrap().port(), "database": "shop",
+				"tables": ["t"], "server_id": 1 },
+			"secret": { "username": "u", "password": "p" },
+		}))
+		.unwrap();
+		let core = crate::connect::api::CoreClient::at(0, String::new()).expect("a client");
+		let source = MySqlSource::new(&spec, Home::Core(core)).unwrap();
+		let Err(Stop::Retry(why)) = source.opts().await else {
+			panic!("a private address was let through");
+		};
+		assert!(why.contains("127.0.0.1"), "{why}");
+	}
+
 	#[test]
-	fn the_agent_never_says_to_add_the_source_again() {
-		let said = for_agent(&format!("a. {COPY_AGAIN}"));
+	fn a_settings_file_never_says_to_add_the_source_again() {
+		let said = for_settings_file(&format!("a. {COPY_AGAIN}"));
 		assert_eq!(
 			said,
-			format!("a. Its changes can no longer be followed from here; {AGENT_COPY_AGAIN}.")
+			format!("a. Its changes can no longer be followed from here; {PLACE_COPY_AGAIN}.")
 		);
 		for step in [
 			"stop this program",
 			"empty its tables",
-			"pheme_agent.place",
+			"pheme.place",
 			"start it again",
 		] {
 			assert!(said.contains(step), "{step}");
@@ -2546,7 +2568,7 @@ mod tests {
 			include_str!("mysql_value.rs"),
 			include_str!("place.rs"),
 			include_str!("foreign.rs"),
-			include_str!("agent.rs"),
+			include_str!("settings.rs"),
 			include_str!("home.rs"),
 		];
 		let mut found = 0;
@@ -2557,7 +2579,7 @@ mod tests {
 				if was.contains("add it again") {
 					found += 1;
 				}
-				let line = for_agent(line).to_lowercase();
+				let line = for_settings_file(line).to_lowercase();
 				assert!(
 					!line.contains("add it again") && !line.contains("remove this source"),
 					"{line}"

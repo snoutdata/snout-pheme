@@ -1,6 +1,6 @@
 //! The connectors.
 //!
-//! `snout-pheme-connect` is a supervisor (`supervisor.rs`) and one child process per connector
+//! `snout-pheme` with `PHEME_PROCESS=connect` is a supervisor (`supervisor.rs`) and one child process per connector
 //! (`child.rs`), each given only its own settings and secret on STDIN. Every child speaks to the core
 //! through one client (`api.rs`).
 //!
@@ -11,14 +11,13 @@
 //! | HTTP webhook, SQS, RabbitMQ, a cluster (Postgres through the router) | `webhook.rs`, `sqs.rs`, `rabbitmq.rs`, `cluster.rs` |
 //! | what may be sent at the same time, and what is a barrier | `order.rs` |
 //! | MySQL source: the first copy and the binlog, its statements, its values | `mysql.rs`, `mysql_statement.rs`, `mysql_value.rs` |
-//! | the program for a customer's own network: its settings, its one private address | `agent.rs` |
+//! | a source and a destination from a settings file, with no core: its one private address | `settings.rs` |
 //! | where a source's changes go and its place comes from: the core, or the target itself | `home.rs` |
 //! | foreign keys that change rows by themselves: the source's against the target's | `foreign.rs` |
 //! | a source's place kept in the target, with the rows (no core, no stored log) | `place.rs` |
 //! | a source's one connection to the core | `source_link.rs` |
 
 pub mod address;
-pub mod agent;
 pub mod api;
 pub mod child;
 pub mod cluster;
@@ -31,6 +30,7 @@ pub mod mysql_value;
 pub mod order;
 pub mod place;
 pub mod rabbitmq;
+pub mod settings;
 pub mod source_link;
 pub mod sqs;
 pub mod supervisor;

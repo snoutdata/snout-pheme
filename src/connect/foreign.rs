@@ -1,5 +1,5 @@
 //! Foreign keys that change rows by themselves (`ON DELETE CASCADE`, `SET NULL`, and on update), for
-//! `snout-pheme-agent`. MySQL writes the parent's change to its binlog and not the children's, so the target
+//! a source started from a settings file (`settings.rs`). MySQL writes the parent's change to its binlog and not the children's, so the target
 //! has to make the same change by itself: it must have the same key with the same rules. What does not match is
 //! refused before a row is copied, with the statement that would make it match.
 

@@ -178,7 +178,7 @@ async fn keep_running(
 	}
 }
 
-/// `snout-pheme-connect --child <id>`, its line (spec and token) written to its STDIN and closed.
+/// `snout-pheme --child <id>`, its line (spec and token) written to its STDIN and closed.
 async fn start(
 	exe: &std::path::Path,
 	id: &str,

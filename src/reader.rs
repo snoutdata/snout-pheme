@@ -26,7 +26,7 @@ use crate::positions;
 use crate::replication::{self, Connection};
 use crate::values::{self, Extra};
 
-/// The publication the agent keeps (or whoever sets the database up).
+/// The publication, kept by whoever sets the database up.
 pub const PUBLICATION: &str = "snout_pheme";
 /// A transaction's changes go to the log in pieces of this many.
 const PIECE: usize = 1000;

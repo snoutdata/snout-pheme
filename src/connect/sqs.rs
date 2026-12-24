@@ -50,7 +50,7 @@ pub struct Sqs {
 	connector: String,
 	settings: Settings,
 	fifo: bool,
-	/// `PHEME_AWS_CREDENTIALS_FILE`, read again before each AssumeRole (the agent rewrites it). None:
+	/// `PHEME_AWS_CREDENTIALS_FILE`, read again before each AssumeRole (the host rewrites it). None:
 	/// the variable is not set, and the connector waits.
 	base_file: Option<PathBuf>,
 	assumed: Option<Credentials>,

@@ -169,7 +169,7 @@ async fn a_cut_leaves_rows_and_place_together() {
 	for (i, cut) in all.into_iter().enumerate() {
 		let source = format!("cut-{i}");
 		db.batch_execute(&format!(
-			"truncate cut_rows; do $$ begin delete from pheme_agent.place where source = '{source}'; exception when others then null; end $$"
+			"truncate cut_rows; do $$ begin delete from pheme.place where source = '{source}'; exception when others then null; end $$"
 		))
 		.await
 		.unwrap();
@@ -242,7 +242,7 @@ async fn one_writer() {
 	.await;
 	let (first, second) = (target(&at, "held"), target(&at, "held"));
 	let _ = first.open().await;
-	db.batch_execute("delete from pheme_agent.place where source = 'held'")
+	db.batch_execute("delete from pheme.place where source = 'held'")
 		.await
 		.unwrap();
 	let mut door = first.open().await.unwrap();
@@ -252,7 +252,7 @@ async fn one_writer() {
 	let mut door = first.open().await.unwrap();
 	door.position().await.unwrap();
 	db.batch_execute(
-		"update pheme_agent.place set held_until = now() - interval '1 s' where source = 'held'",
+		"update pheme.place set held_until = now() - interval '1 s' where source = 'held'",
 	)
 	.await
 	.unwrap();
@@ -282,7 +282,7 @@ async fn a_refused_row_keeps_the_place() {
 	.await;
 	let t = target(&at, "bad");
 	let _ = t.open().await;
-	db.batch_execute("delete from pheme_agent.place where source = 'bad'")
+	db.batch_execute("delete from pheme.place where source = 'bad'")
 		.await
 		.unwrap();
 	let mut door = t.open().await.unwrap();

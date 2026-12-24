@@ -1,5 +1,5 @@
 //! Where a source's changes go and where its place comes from: the core of a project's pod
-//! (`source_link.rs`), or the target database itself (`place.rs`, `snout-pheme-agent`).
+//! (`source_link.rs`), or the target database itself (`place.rs`, started from a settings file).
 
 use crate::api_types::{ChildState, SourceEvents, SourcePosition};
 use crate::connect::api::CoreClient;

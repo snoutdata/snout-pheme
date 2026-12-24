@@ -1,7 +1,7 @@
 //! The stored log's object storage: put, get, list and delete under the project's prefix of its
 //! bucket, signed with `sigv4.rs`.
 //!
-//! The credentials are the pod's, scoped to `<bucket>/<ref>/` and rewritten by the agent every 20
+//! The credentials are the pod's, scoped to `<bucket>/<ref>/` and rewritten by the host every 20
 //! minutes into a file; it is read again when the copy in memory is within 5 minutes of expiring.
 //! `PHEME_S3_ENDPOINT` points at another S3 (a local one in tests), addressed by path.
 

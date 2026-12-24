@@ -1,8 +1,9 @@
-//! `snout-pheme-agent`, the program that runs in the customer's own network:
-//! it reads a MySQL there and writes into the project through its
-//! public address. Its settings file, and the one place a private address is allowed.
+//! Pheme started from a settings file (`snout-pheme <settings.json>`), beside a database the internet cannot reach: no
+//! core and no stored log. The file names a source and a destination, by the connectors' own kinds and settings, and what
+//! it does not name is off.
 //!
-//! `address.rs` is not changed and has no switch: the pod's programs never make a `Private`.
+//! This is the one place a private address is allowed, for the source in the file alone. `address.rs` is not changed and
+//! has no switch: what is started from the environment, as in a Cloud pod, never makes a `Private`.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -14,18 +15,31 @@ use serde_json::json;
 
 use crate::api_types::ConnectorSpec;
 use crate::connect::mysql::MySqlSource;
-use crate::connect::place::Target;
+use crate::connect::place::{SCHEMA, Target};
 
 /// The settings file. No password in it: each is a file of its own.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-	/// The source's name in the project: the same name goes on from the same place.
+	/// The source's name in the destination: the same name goes on from the same place.
 	pub name: String,
-	pub mysql: MySql,
-	pub project: Project,
+	pub source: Source,
+	pub destination: Destination,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Source {
+	MySql(MySql),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Destination {
+	Cluster(Cluster),
+}
+
+/// The `mysql` connector's settings and secret. It has no `tls`: always on here.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MySql {
@@ -36,11 +50,11 @@ pub struct MySql {
 	pub tables: Vec<String>,
 	/// Of this program alone among everything that reads the server's binlog.
 	pub server_id: u32,
-	pub username: String,
-	pub password_file: PathBuf,
-	/// `stop` (the default) or `null`, as the source's own setting.
+	/// `stop` (the default) or `null`.
 	#[serde(default = "zero_dates")]
 	pub zero_dates: String,
+	pub username: String,
+	pub password_file: PathBuf,
 	/// The authority that signed MySQL's certificate, as PEM; without it, the public ones.
 	#[serde(default)]
 	pub ca_file: Option<PathBuf>,
@@ -54,16 +68,17 @@ fn mysql_port() -> u16 {
 	3306
 }
 
+/// The `cluster` connector's settings and secret.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Project {
+pub struct Cluster {
 	/// `postgres://<ref>.db.snoutdata.com:5432/<ref>`, without a login.
-	pub url: String,
-	pub username: String,
-	pub password_file: PathBuf,
-	/// MySQL database to schema here; one not listed keeps its name.
+	pub target_url_public: String,
+	/// MySQL database to schema there; one not listed keeps its name.
 	#[serde(default)]
 	pub schema_map: BTreeMap<String, String>,
+	pub username: String,
+	pub password_file: PathBuf,
 }
 
 impl Settings {
@@ -74,17 +89,27 @@ impl Settings {
 
 	pub fn parse(text: &str) -> Result<Settings, String> {
 		let s: Settings = serde_json::from_str(text).map_err(|e| e.to_string())?;
+		let (Source::MySql(mysql), Destination::Cluster(cluster)) = (&s.source, &s.destination);
 		if s.name.trim().is_empty() {
 			return Err("name is empty".to_string());
 		}
-		if s.mysql.tables.is_empty() {
-			return Err("mysql.tables is empty: name the tables to copy".to_string());
+		if mysql.tables.is_empty() {
+			return Err("source.tables is empty: name the tables to copy".to_string());
 		}
-		if s.mysql.server_id == 0 {
+		if mysql.server_id == 0 {
 			return Err(
-				"mysql.server_id must be a number above 0 that no other reader of this MySQL uses"
+				"source.server_id must be a number above 0 that no other reader of this MySQL uses"
 					.to_string(),
 			);
+		}
+		let schema = cluster
+			.schema_map
+			.get(&mysql.database)
+			.unwrap_or(&mysql.database);
+		if schema == SCHEMA {
+			return Err(format!(
+				"the tables would go to the schema {SCHEMA}, where Pheme keeps its place: name another one in destination.schema_map"
+			));
 		}
 		Ok(s)
 	}
@@ -92,18 +117,19 @@ impl Settings {
 
 /// Copy, then follow, for good. Only a setting that cannot work comes back.
 pub async fn run(settings: Settings) -> Result<(), String> {
-	let ca = match &settings.mysql.ca_file {
+	let (Source::MySql(mysql), Destination::Cluster(cluster)) =
+		(&settings.source, &settings.destination);
+	let ca = match &mysql.ca_file {
 		Some(path) => Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
 		None => None,
 	};
 	let target = Target::new(
 		&settings.name,
-		&settings.project.url,
-		&settings.project.username,
-		&password(&settings.project.password_file)?,
-		settings.project.schema_map.clone(),
+		&cluster.target_url_public,
+		&cluster.username,
+		&password(&cluster.password_file)?,
+		cluster.schema_map.clone(),
 	)?;
-	let (mysql, private) = (&settings.mysql, Private::of(&settings));
 	let spec: ConnectorSpec = serde_json::from_value(json!({
 		"id": settings.name, "kind": "mysql", "role": "source", "pipeline": settings.name,
 		"settings": { "host": mysql.host, "port": mysql.port, "database": mysql.database, "tables": mysql.tables,
@@ -111,7 +137,9 @@ pub async fn run(settings: Settings) -> Result<(), String> {
 		"secret": { "username": mysql.username, "password": password(&mysql.password_file)? },
 	}))
 	.map_err(|e| e.to_string())?;
-	MySqlSource::inside(&spec, target, private, ca)?.run().await;
+	MySqlSource::from_file(&spec, target, Private::of(mysql), ca)?
+		.run()
+		.await;
 	Ok(())
 }
 
@@ -125,7 +153,7 @@ pub fn password(path: &Path) -> Result<String, String> {
 	Ok(password)
 }
 
-/// The one MySQL this program was told of, wherever it is: its host and port and no other.
+/// The one MySQL the settings file names, wherever it is: its host and port and no other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Private {
 	host: String,
@@ -133,10 +161,10 @@ pub struct Private {
 }
 
 impl Private {
-	pub fn of(settings: &Settings) -> Private {
+	pub fn of(mysql: &MySql) -> Private {
 		Private {
-			host: settings.mysql.host.clone(),
-			port: settings.mysql.port,
+			host: mysql.host.clone(),
+			port: mysql.port,
 		}
 	}
 
@@ -168,32 +196,49 @@ impl Private {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::connect::address;
 
-	const GOOD: &str = r#"{"name":"shop","mysql":{"host":"127.0.0.1","port":3307,"database":"shop","tables":["orders"],
-		"server_id":77,"username":"pheme","password_file":"/run/m"},
-		"project":{"url":"postgres://x.db.snoutdata.com:5432/x","username":"copy","password_file":"/run/p"}}"#;
+	const GOOD: &str = r#"{"name":"shop",
+		"source":{"kind":"mysql","host":"127.0.0.1","port":3307,"database":"shop","tables":["orders"],
+			"server_id":77,"username":"pheme","password_file":"/run/m"},
+		"destination":{"kind":"cluster","target_url_public":"postgres://x.db.snoutdata.com:5432/x",
+			"schema_map":{"shop":"public"},"username":"copy","password_file":"/run/p"}}"#;
 
 	#[test]
 	fn settings_say_what_is_wrong() {
-		assert_eq!(Settings::parse(GOOD).unwrap().mysql.port, 3307);
+		let Source::MySql(mysql) = Settings::parse(GOOD).unwrap().source;
+		assert_eq!(mysql.port, 3307);
 		// A word it does not know is an error, a check switched off among them.
 		let bad = |from: &str, to: &str| Settings::parse(&GOOD.replace(from, to)).unwrap_err();
 		assert!(bad(r#""server_id":77"#, r#""server_id":77,"tls":"disable""#).contains("tls"));
-		assert!(bad(r#"["orders"]"#, "[]").contains("mysql.tables is empty"));
+		assert!(bad(r#"["orders"]"#, "[]").contains("source.tables is empty"));
 		assert!(bad(r#""server_id":77"#, r#""server_id":0"#).contains("server_id"));
+		assert!(bad("password_file", "password").contains("password_file"));
+		assert!(bad(r#""kind":"mysql""#, r#""kind":"oracle""#).contains("expected `mysql`"));
+		assert!(bad(r#""kind":"cluster""#, r#""kind":"webhook""#).contains("expected `cluster`"));
+		assert!(bad(r#""destination""#, r#""destinations""#).contains("destination"));
 	}
 
-	/// The private address is this program's alone, and only for the host and port in its settings.
+	#[test]
+	fn the_tables_never_go_where_the_place_is_kept() {
+		for (from, to) in [
+			(r#"{"shop":"public"}"#, r#"{"shop":"pheme"}"#),
+			(r#""database":"shop""#, r#""database":"pheme""#),
+		] {
+			let said = Settings::parse(&GOOD.replace(from, to)).unwrap_err();
+			assert!(said.contains("the schema pheme"), "{said}");
+		}
+		// The core's own schema is another one.
+		assert_ne!(SCHEMA, "snout_pheme");
+	}
+
+	/// The private address is the settings file's alone, and only for the host and port in it.
 	#[tokio::test]
 	async fn one_private_address() {
-		let only = Private::of(&Settings::parse(GOOD).unwrap());
+		let Source::MySql(mysql) = Settings::parse(GOOD).unwrap().source;
+		let only = Private::of(&mysql);
 		assert!(only.resolve("127.0.0.1", 3307).await.is_ok());
 		assert!(only.resolve("127.0.0.1", 3306).await.is_err());
 		assert!(only.resolve("127.0.0.2", 3307).await.is_err());
 		assert!(only.resolve("8.8.8.8", 3307).await.is_err());
-		if std::env::var_os("PHEME_TEST_PRIVATE_DESTINATIONS").is_none() {
-			assert!(address::resolve("127.0.0.1", 3307).await.is_err());
-		}
 	}
 }

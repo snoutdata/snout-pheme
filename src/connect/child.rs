@@ -1,4 +1,4 @@
-//! One connector's child process (`snout-pheme-connect --child <id>`): reads its spec and its own API
+//! One connector's child process (`snout-pheme --child <id>`): reads its spec and its own API
 //! token from STDIN (one JSON line, the only place its secret ever comes from), then runs its kind for
 //! good.
 

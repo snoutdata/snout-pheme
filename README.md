@@ -12,7 +12,7 @@ Pheme is the Greek goddess of news and rumour.
 - [An event](#an-event)
 - [Running it](#running-it)
 - [The connectors](#the-connectors)
-- [snout-pheme-agent](#snout-pheme-agent)
+- [Next to a private MySQL](#next-to-a-private-mysql)
 - [Building it](#building-it)
 - [Threat model](#threat-model)
 
@@ -24,7 +24,7 @@ Pheme is the Greek goddess of news and rumour.
   Postgres that a change was received only once that change is in object storage, about a second later.
 - **The stored log** keeps changes for a number of days you choose. A destination that was away goes on
   from where it stopped, and a slow destination does not make Postgres keep more of its own log.
-- **The connectors** (`snout-pheme-connect`) are one process per destination. Each has only its own
+- **The connectors** (`snout-pheme` with `PHEME_PROCESS=connect`) are one process per destination. Each has only its own
   secret and its own token.
 - **The first copy.** A new destination first gets every row its tables hold, then the changes from that
   exact point on. You can also start from now, without the copy.
@@ -157,30 +157,46 @@ It says how far behind each server and each destination is, and why one is waiti
 - **A destination that refuses** is tried again after 1 second, then 2, up to every 60 seconds.
   `set_aside_after` puts a change that is refused again and again to one side, so the rest can go on.
 - **Only public addresses.** A connector refuses private, loopback and link local addresses, and a release
-  build has no setting for that.
+  build has no setting for that. The one exception is the MySQL named in a settings file (below).
 
-## snout-pheme-agent
+## Next to a private MySQL
 
-`snout-pheme-agent` is for a MySQL the internet cannot reach. It runs in the same network as the MySQL,
-copies the tables you name into a SnoutData project, and follows their changes. It only makes outgoing
-connections, listens on nothing and keeps nothing on disk. Its place is saved in the project, in the same
-transaction as the rows.
+For a MySQL the internet cannot reach, run the same image in the MySQL's own network, with a settings file:
 
-[Copy a private MySQL into your project](./AGENT-GUIDE.md) is the guide: what MySQL and the project need, the
+    docker run -v "$PWD/pheme:/config:ro" snout-pheme /config/settings.json
+
+The file names a source of kind `mysql` and a destination of kind `cluster`, with the settings in the table
+above. What is not in the file is off: there is no core, no stored log and no API.
+
+    { "name": "shop",
+      "source": { "kind": "mysql", "host": "10.0.0.5", "database": "shop", "tables": ["orders"], "server_id": 88001,
+                  "username": "pheme", "password_file": "/config/mysql-password" },
+      "destination": { "kind": "cluster", "target_url_public": "postgres://db.example.com:5432/shop",
+                       "schema_map": { "shop": "public" },
+                       "username": "pheme_copy", "password_file": "/config/project-password" } }
+
+- It copies the tables you name and follows their changes. It only makes outgoing connections, listens on nothing
+  and keeps nothing on disk. Its place is saved in the destination, in the table `pheme.place`, in the same
+  transaction as the rows.
+- Passwords are files of their own. `ca_file` names the authority that signed MySQL's certificate. Both connections
+  always use TLS, so there is no `tls`.
+- Only this way may the MySQL be at a private address, and only at the host and port in the file. The destination
+  has to be at a public one.
+
+[Run Pheme next to your private MySQL](./PRIVATE-MYSQL.md) is the guide: what MySQL and the project need, the
 settings file, how to start it and how to see how it goes.
 
 ## Building it
 
 The images and `scripts/dev.sh` need Docker and nothing else.
 
-    docker build -t snout-pheme -f Containerfile .                    # the core and the connectors
-    docker build -t snout-pheme-agent -f Containerfile.agent .        # the agent
-    bash scripts/dev.sh cargo test                                    # the unit tests
+    docker build -t snout-pheme -f Containerfile .    # the image
+    bash scripts/dev.sh cargo test                    # the unit tests
 
 With Rust on your machine and Docker for the databases:
 
-    bash scripts/it-place.sh     # the agent's saved place, against a real Postgres
-    bash scripts/it-agent.sh     # the agent from MySQL to Postgres, every change compared
+    bash scripts/it-place.sh             # the place saved with the rows, against a real Postgres
+    bash scripts/it-private-mysql.sh     # from a settings file, MySQL to Postgres, every change compared
 
 This repository is a copy of the folder where SnoutData develops Pheme. The core's own integration tests
 are not in it, because they read their settings from SnoutData Cloud's code.

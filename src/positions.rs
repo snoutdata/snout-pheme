@@ -1,7 +1,7 @@
 //! What the core keeps in the project's home database, schema `snout_pheme`: each connector's place in each node's log, the first copies' progress, the
 //! connectors' states, what was set aside, the outside sources' resume points and the logs' floors.
 //!
-//! The home's replica has all of it. The schema is the agent's (owned by `snout_pheme`); the tables
+//! The home's replica has all of it. The schema is made before the core starts (owned by `snout_pheme`); the tables
 //! are made here, at start, so the core and its tables change together. A node's own bookmark is its
 //! slot and is not written here.
 

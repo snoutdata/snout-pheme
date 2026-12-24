@@ -1,8 +1,8 @@
-//! A source's place kept in the target database itself: the
-//! program that runs in the customer's network has no core and no stored log. Each source
+//! A source's place kept in the target database itself:
+//! started from a settings file (`settings.rs`), Pheme has no core and no stored log. Each source
 //! transaction's rows and the place after them are one transaction there: both are kept, or neither.
 //!
-//! - **One writer.** The source's row in `pheme_agent.place` names its holder, until when, and an
+//! - **One writer.** The source's row in `pheme.place` names its holder, until when, and an
 //!   `epoch` that every opening raises. A second program finds it held and is refused; one that takes over
 //!   after the first went silent raises the epoch, and whatever the first still sends changes no row.
 //! - **The first statement of every transaction** moves the place `where epoch` is this door's, and
@@ -27,15 +27,17 @@ use crate::connect::foreign::{self, Foreign, ForeignKey, Rule, same_keys};
 use crate::connect::quote_ident;
 use crate::event::{Event, Op};
 
+/// Its own schema in the target. The core's, in a project that has change streams, is `snout_pheme`.
+pub const SCHEMA: &str = "pheme";
 /// How long a holder that says nothing keeps the place. The source speaks at least every 5 seconds.
 const LEASE_SECS: f64 = 60.0;
 /// The target ends a transaction whose program went away without closing, so the place is not locked for good.
 const BEGIN_SQL: &str = "START TRANSACTION; set local idle_in_transaction_session_timeout = '30s'";
-/// What a customer of `snout-pheme-agent` does for a new first copy.
-pub const AGENT_COPY_AGAIN: &str = "stop this program, empty its tables in the project, delete this source's row in \
-	pheme_agent.place and start it again for a new first copy";
+/// What someone who runs it from a settings file does for a new first copy.
+pub const PLACE_COPY_AGAIN: &str = "stop this program, empty its tables in the project, delete this source's row in \
+	pheme.place and start it again for a new first copy";
 
-const MOVE_SQL: &str = "update pheme_agent.place set position = $3, lsn = $4, updated_at = now(), \
+const MOVE_SQL: &str = "update pheme.place set position = $3, lsn = $4, updated_at = now(), \
 	held_until = clock_timestamp() + make_interval(secs => $5) where source = $1 and epoch = $2";
 /// The foreign keys from or to a schema's tables ($1), a table of another schema by both its names. One that is not
 /// enforced does nothing; one that sets only some of its columns is a rule MySQL has not.
@@ -57,10 +59,10 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 /// What the target needs once; the login may make it, or the owner does.
 pub fn setup_sql() -> String {
-	format!("create schema if not exists pheme_agent; {TABLE_SQL}")
+	format!("create schema if not exists pheme; {TABLE_SQL}")
 }
 
-const TABLE_SQL: &str = "create table if not exists pheme_agent.place (source text primary key, holder text not null, \
+const TABLE_SQL: &str = "create table if not exists pheme.place (source text primary key, holder text not null, \
 	epoch bigint not null, held_until timestamptz not null, position jsonb, lsn text, state text, detail text, \
 	updated_at timestamptz not null default now())";
 
@@ -112,24 +114,27 @@ impl Target {
 		password: &str,
 		schema_map: BTreeMap<String, String>,
 	) -> Result<Target, String> {
-		let mut config: tokio_postgres::Config =
-			url.parse().map_err(|e| format!("the target's url: {e}"))?;
+		let mut config: tokio_postgres::Config = url
+			.parse()
+			.map_err(|e| format!("destination.target_url_public: {e}"))?;
 		let host = match config.get_hosts() {
 			[tokio_postgres::config::Host::Tcp(host)] => host.clone(),
-			_ => return Err("the target's url: one host by name or address".to_string()),
+			_ => {
+				return Err("destination.target_url_public: one host by name or address".to_string());
+			}
 		};
 		if !config.get_hostaddrs().is_empty() {
-			return Err("the target's url: no hostaddr".to_string());
+			return Err("destination.target_url_public: no hostaddr".to_string());
 		}
 		let port = match config.get_ports() {
 			[] => 5432,
 			[port] => *port,
-			_ => return Err("the target's url: one port".to_string()),
+			_ => return Err("destination.target_url_public: one port".to_string()),
 		};
 		config
 			.user(username)
 			.password(password)
-			.application_name("snout-pheme-agent")
+			.application_name("snout-pheme")
 			.connect_timeout(Duration::from_secs(15))
 			.ssl_mode(ssl_mode());
 		let mut run = [0u8; 16];
@@ -152,7 +157,7 @@ impl Target {
 	}
 
 	/// How it goes, for whoever looks at the project: on a connection of its own, and only while this
-	/// program is the holder. Read it with `select * from pheme_agent.place`.
+	/// program is the holder. Read it with `select * from pheme.place`.
 	pub async fn say(&self, state: &str, detail: Option<&str>) -> Result<(), PlaceError> {
 		let said = async {
 			let client = dial(&self.config, &self.host, self.port)
@@ -160,7 +165,7 @@ impl Target {
 				.map_err(PlaceError::Lost)?;
 			client
 				.execute(
-					"update pheme_agent.place set state = $3, detail = $4, updated_at = now() where source = $1 and holder = $2",
+					"update pheme.place set state = $3, detail = $4, updated_at = now() where source = $1 and holder = $2",
 					&[&self.source, &self.holder, &state, &detail],
 				)
 				.await
@@ -178,7 +183,7 @@ impl Target {
 			.map_err(|e| {
 				PlaceError::Lost(format!("connecting to {}:{}: {e}", self.host, self.port))
 			})?;
-		let take = "insert into pheme_agent.place as p (source, holder, epoch, held_until) \
+		let take = "insert into pheme.place as p (source, holder, epoch, held_until) \
 			values ($1, $2, 1, clock_timestamp() + make_interval(secs => $3)) \
 			on conflict (source) do update set holder = excluded.holder, epoch = p.epoch + 1, \
 			held_until = clock_timestamp() + make_interval(secs => $3) \
@@ -201,7 +206,7 @@ impl Target {
 					made = true;
 					// Asked first: Postgres wants the right to make a schema even for one that is there.
 					let there: bool = client
-						.query_one("select to_regnamespace('pheme_agent') is not null", &[])
+						.query_one("select to_regnamespace('pheme') is not null", &[])
 						.await
 						.map_err(|e| lost(&e))?
 						.get(0);
@@ -400,7 +405,7 @@ impl Door {
 		let saved: Option<Value> = self
 			.client
 			.query_opt(
-				"select position from pheme_agent.place where source = $1 and epoch = $2 for update",
+				"select position from pheme.place where source = $1 and epoch = $2 for update",
 				&[&self.source, &self.epoch],
 			)
 			.await
@@ -420,7 +425,7 @@ impl Door {
 			let other = self
 				.client
 				.query_opt(
-					"select source from pheme_agent.place where source <> $1 and position -> 'route' ->> 'schema' = $2 \
+					"select source from pheme.place where source <> $1 and position -> 'route' ->> 'schema' = $2 \
 					 and position -> 'tied' ?| $3::text[] limit 1",
 					&[&self.source, &schema, &names],
 				)
@@ -499,7 +504,7 @@ impl Door {
 		self.usable()?;
 		let who: [&(dyn ToSql + Sync); 3] = [&self.source, &self.epoch, &LEASE_SECS];
 		let asked = self.client.query_opt(
-			"update pheme_agent.place set held_until = clock_timestamp() + make_interval(secs => $3) \
+			"update pheme.place set held_until = clock_timestamp() + make_interval(secs => $3) \
 			 where source = $1 and epoch = $2 returning position, lsn",
 			&who,
 		);
@@ -630,7 +635,7 @@ impl Door {
 		let sqlstate = e.code().map_or("", SqlState::code);
 		if event.op == Op::Truncate && e.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED) {
 			return PlaceError::Stopped(format!(
-				"{table} was emptied in MySQL (TRUNCATE) while other tables' foreign keys point to it, which Postgres does not allow ({}). The copy cannot go on from here: {AGENT_COPY_AGAIN}",
+				"{table} was emptied in MySQL (TRUNCATE) while other tables' foreign keys point to it, which Postgres does not allow ({}). The copy cannot go on from here: {PLACE_COPY_AGAIN}",
 				said(e)
 			));
 		}

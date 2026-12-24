@@ -1,41 +1,42 @@
 #!/usr/bin/env bash
-# snout-pheme-agent end to end on this machine: MySQL 8.0 with a certificate from an authority made here, Postgres 19
-# as the project, the program as a debug build. Triggers in MySQL journal every change, triggers in Postgres every
+# Pheme started from a settings file, end to end on this machine: MySQL 8.0 with a certificate from an authority made
+# here, Postgres 19 as the project, owned by a login that is no superuser, and Pheme as a debug build. Triggers in MySQL journal every change, triggers in Postgres every
 # change that arrives, and the two journals are compared, change by change, with the final rows.
-#   bash scripts/it-agent.sh [tls changes second gone resume lost far cascade owned refused points]
-# AGENT_ROUTER=<a snout-lepis image>: the program reaches Postgres through that router over TLS, its certificate checked, as it
+#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points remove]
+# PHEME_ROUTER=<a snout-lepis image>: the program reaches Postgres through that router over TLS, its certificate checked, as it
 # does a project; a router restarts in the middle too.
-# Containers pheme-agent-<pid>-*, removed after. Without a router the program's Postgres connection has no TLS (a debug build's switch).
+# Containers pheme-private-<pid>-*, removed after. Without a router the program's Postgres connection has no TLS (a debug build's switch).
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; stack="$(cd "$here/.." && pwd)"
-steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points); [ $# -gt 0 ] || [ -z "${AGENT_ROUTER:-}" ] || steps+=(door)
-run="pheme-agent-$$"; work="$(mktemp -d "${TMPDIR:-/tmp}/pheme-agent.XXXXXX")"; agent=; first=; far=
+steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points remove); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
+run="pheme-private-$$"; work="$(mktemp -d "${TMPDIR:-/tmp}/pheme-private.XXXXXX")"; pheme=; first=; far=
 export PHEME_TEST_PRIVATE_DESTINATIONS=1
 cleanup() {
-	for p in $agent $first $far; do kill -9 "$p" 2>/dev/null || true; done
+	for p in $pheme $first $far; do kill -9 "$p" 2>/dev/null || true; done
 	docker rm -fv "$run-lepis" "$run-pg" "$run-my" >/dev/null 2>&1 || true
 	echo "its files: $work"
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; for l in "$work"/*.log; do echo "--- $l"; tail -6 "$l"; done >&2 || true; exit 1; }
 my() { docker exec -i -e MYSQL_PWD=pw "$run-my" mysql -h127.0.0.1 -uroot --default-character-set=utf8mb4 -N -r shop "$@"; }
-pg() { docker exec -i "$run-pg" psql -qtAX -v ON_ERROR_STOP=1 -U postgres "$@"; }
+# The project, as its owner, who is no superuser.
+pg() { docker exec -i "$run-pg" psql -qtAX -v ON_ERROR_STOP=1 -U owner -d postgres "$@"; }
 port() { docker port "$1" "$2" | sed 's/.*://' | head -1; }
 # Where the program finds the project: Postgres itself, or the router before it.
 door() {
-	pg_port="$(port "$run-pg" "$([ -n "${AGENT_ROUTER:-}" ] && echo 6432 || echo 5432)/tcp")"
-	[ -n "${AGENT_ROUTER:-}" ] || return 0
+	pg_port="$(port "$run-pg" "$([ -n "${PHEME_ROUTER:-}" ] && echo 6432 || echo 5432)/tcp")"
+	[ -n "${PHEME_ROUTER:-}" ] || return 0
 	docker rm -f "$run-lepis" >/dev/null 2>&1 || true
 	docker run -d --name "$run-lepis" --network "container:$run-pg" -v "$work/tls:/tls:ro" \
 		-e "LEPIS_TLS_CERT=/tls/${1:-router}.pem" -e "LEPIS_TLS_KEY=/tls/${2:-router.key}.pem" -e LEPIS_PORT=6432 -e LEPIS_HOME=127.0.0.1:5432 -e LEPIS_HOME_SSLMODE=disable \
-		-e LEPIS_SERVICE_USER=postgres -e LEPIS_SERVICE_PASSWORD=pw "$AGENT_ROUTER" >/dev/null
+		-e LEPIS_SERVICE_USER=postgres -e LEPIS_SERVICE_PASSWORD=pw "$PHEME_ROUTER" >/dev/null
 	for _ in $(seq 60); do docker exec -e PGPASSWORD=pw "$run-pg" psql -h 127.0.0.1 -p 6432 -U postgres -c 'select 1' >/dev/null 2>&1 && return 0; sleep 0.5; done
 	docker logs "$run-lepis" 2>&1 | tail -5; fail "the router did not start"
 }
 pg_ready() { for _ in $(seq 60); do docker exec "$run-pg" pg_isready -q -h 127.0.0.1 -U postgres && return 0; sleep 0.5; done; fail "Postgres did not start"; }
 
-(cd "$stack" && cargo build -q -p snout-pheme --bin snout-pheme-agent)
-bin="${CARGO_TARGET_DIR:-$stack/target}/debug/snout-pheme-agent"
+(cd "$stack" && cargo build -q -p snout-pheme --bin snout-pheme)
+bin="${CARGO_TARGET_DIR:-$stack/target}/debug/snout-pheme"
 
 mkdir "$work/tls"
 (
@@ -52,7 +53,7 @@ mkdir "$work/tls"
 	chmod 644 ./*.pem
 )
 chmod 755 "$work" "$work/tls"
-if [ -n "${AGENT_ROUTER:-}" ]; then export PHEME_TEST_TARGET_CA="$work/tls/ca.pem"; else export PHEME_TEST_NO_TLS=1; fi
+if [ -n "${PHEME_ROUTER:-}" ]; then export PHEME_TEST_TARGET_CA="$work/tls/ca.pem"; else export PHEME_TEST_NO_TLS=1; fi
 docker run -d --name "$run-pg" -p 127.0.0.1::5432 -p 127.0.0.1::6432 -e POSTGRES_PASSWORD=pw postgres:19 -c wal_level=logical -c max_prepared_transactions=64 >/dev/null
 docker run -d --name "$run-my" -p 127.0.0.1::3306 -v "$work/tls:/tls:ro" -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=shop mysql:8.0 \
 	--ssl-ca=/tls/ca.pem --ssl-cert=/tls/cert.pem --ssl-key=/tls/key.pem >/dev/null
@@ -85,9 +86,14 @@ create procedure writes(in rounds int) begin
 		commit; do sleep(0.004);
 	end while; end//
 SQL
-# The program's login: no more than the design says it needs.
+docker exec "$run-pg" psql -qX -v ON_ERROR_STOP=1 -U postgres -c "create role owner login createrole" -c "alter database postgres owner to owner"
+[ "$(pg -c "select rolsuper from pg_roles where rolname = current_user")" = f ] || fail "the project's owner is a superuser"
+# The program's login, made as PRIVATE-MYSQL.md says, by the owner: no more than it needs.
 pg <<'SQL'
 create role copy login password 'copypw';
+grant connect on database postgres to copy;
+grant copy to current_user;
+grant usage on schema public to copy;
 create table orders (id bigint primary key, n int not null, note text);
 create table arrived (at bigint generated always as identity, j jsonb);
 create function journal() returns trigger language plpgsql security definer as $$ begin
@@ -96,28 +102,29 @@ create function journal() returns trigger language plpgsql security definer as $
 	return null; end $$;
 create trigger j after insert or update or delete on orders for each row execute function journal();
 grant select, insert, update, delete, truncate on orders to copy;
-create schema pheme_agent; grant usage, create on schema pheme_agent to copy;
+create schema pheme;
+grant usage, create on schema pheme to copy;
 SQL
 # settings <name> <host> <ca, or empty> <table,table>
 settings() {
 	python3 - "$work" "$my_port" "$pg_port" "$@" <<'PY'
 import json, sys
 work, my, pg, name, host, ca, table = sys.argv[1:]
-m = {"host": host, "port": int(my), "database": "shop", "tables": table.split(","), "server_id": 88001 + sum(map(ord, name)),
+s = {"kind": "mysql", "host": host, "port": int(my), "database": "shop", "tables": table.split(","), "server_id": 88001 + sum(map(ord, name)),
 	"username": "pheme", "password_file": work + "/my.pw"}
 if ca:
-	m["ca_file"] = ca
-p = {"url": f"postgres://127.0.0.1:{pg}/postgres", "username": "copy", "password_file": work + "/pg.pw", "schema_map": {"shop": "public"}}
-json.dump({"name": name, "mysql": m, "project": p}, open(f"{work}/{name}.json", "w"))
+	s["ca_file"] = ca
+d = {"kind": "cluster", "target_url_public": f"postgres://127.0.0.1:{pg}/postgres", "username": "copy", "password_file": work + "/pg.pw", "schema_map": {"shop": "public"}}
+json.dump({"name": name, "source": s, "destination": d}, open(f"{work}/{name}.json", "w"))
 PY
 }
 # A step back of the place is never right: the first one in any log ends the run.
 net() { ! grep -l 'the source went back' "$work"/*.log 2>/dev/null || fail "a source went back"; }
-start() { "$bin" "$work/$1.json" 2>>"$work/$1.log" & agent=$!; }
-stop() { kill -9 "$agent" 2>/dev/null || true; wait "$agent" 2>/dev/null || true; agent=; net; }
+start() { "$bin" "$work/$1.json" 2>>"$work/$1.log" & pheme=$!; }
+stop() { kill -9 "$pheme" 2>/dev/null || true; wait "$pheme" 2>/dev/null || true; pheme=; net; }
 says() { for _ in $(seq 60); do grep -q "$2" "$work/$1.log" && return 0; net; sleep 0.5; done; fail "$1 did not say: $2"; }
 # What a minute of silence does: the place of a killed program may be taken.
-free() { pg -c "update pheme_agent.place set held_until = now() where source = '$1'" >/dev/null; }
+free() { pg -c "update pheme.place set held_until = now() where source = '$1'" >/dev/null; }
 pair() {
 	my -e "create table $1 (id int primary key); insert into $1 values (1)"
 	pg -c "create table $1 (id int primary key); grant select, insert, update, delete, truncate on $1 to copy"
@@ -153,13 +160,13 @@ count() { pg -c "select count(*) from $1"; }
 dies() {
 	PHEME_TEST_DIE="$1" start "$2"
 	if [ -n "${3:-}" ]; then says "$2" 'first copy done'; my -e "$3"; fi
-	for _ in $(seq 120); do kill -0 "$agent" 2>/dev/null || break; sleep 0.25; done
+	for _ in $(seq 120); do kill -0 "$pheme" 2>/dev/null || break; sleep 0.25; done
 	stop; grep -q "killed at: $1" "$work/$2.log" || fail "$2 did not get to $1"; free "$2"
 }
 # Run until rows are there and the copy is not done, then kill.
 midway() {
 	start "$1"
-	for _ in $(seq 200); do [ "$(pg -c "select position ? 'copied' from pheme_agent.place where source = '$1'")" = t ] && break; sleep 0.05; done
+	for _ in $(seq 200); do [ "$(pg -c "select position ? 'copied' from pheme.place where source = '$1'")" = t ] && break; sleep 0.05; done
 	stop; free "$1"; ! grep -q 'first copy done' "$work/$1.log" || fail "$1 was not killed midway"
 }
 
@@ -196,7 +203,7 @@ for s in "${steps[@]}"; do
 				cuts=$((cuts + $(pg -c "select count(pg_terminate_backend(pid)) from pg_stat_activity where usename = 'copy'")))
 			fi
 		done
-		if [ -n "${AGENT_ROUTER:-}" ]; then echo "the router restarts"; docker restart -t 1 "$run-lepis" >/dev/null; sleep 6; fi
+		if [ -n "${PHEME_ROUTER:-}" ]; then echo "the router restarts"; docker restart -t 1 "$run-lepis" >/dev/null; sleep 6; fi
 		echo "the project's server restarts"
 		docker restart -t 1 "$run-pg" >/dev/null; pg_ready
 		stop; door; settings main localhost "$ca" orders; free main; start main
@@ -234,8 +241,8 @@ PY
 	second)
 		pair t2
 		settings two localhost "$ca" t2; cp "$work/two.json" "$work/again.json"
-		start two; first=$agent; says two 'first copy done'
-		held() { pg -c "select holder, position is not null from pheme_agent.place where source = 'two'"; }
+		start two; first=$pheme; says two 'first copy done'
+		held() { pg -c "select holder, position is not null from pheme.place where source = 'two'"; }
 		before="$(held)"
 		start again; says again 'another program is copying'
 		my -e "insert into t2 values (2)"; sleep 8
@@ -253,20 +260,20 @@ PY
 		my -e "insert into t3 values (3)"
 		start gone; says gone 'no longer has the binlog'; sleep 3; stop
 		[ "$(pg -c 'select count(*) from t3')" = 1 ] || fail "it went on past the missing log"
-		pg -c "select state, detail from pheme_agent.place where source = 'gone'"
+		pg -c "select state, detail from pheme.place where source = 'gone'"
 		;;
 	door)
 		# The project's side: a certificate for another name, and one of an authority nobody knows, are refused; so is no TLS.
 		pair t9
 		settings doorok localhost "$ca" t9; cp "$work/doorok.json" "$work/doorname.json"; cp "$work/doorok.json" "$work/doorca.json"
-		(unset PHEME_TEST_TARGET_CA; exec "$bin" "$work/doorca.json" 2>>"$work/doorca.log") & agent=$!
+		(unset PHEME_TEST_TARGET_CA; exec "$bin" "$work/doorca.json" 2>>"$work/doorca.log") & pheme=$!
 		says doorca 'UnknownIssuer'; stop
 		door cert key; settings doorname localhost "$ca" t9; start doorname; says doorname 'not valid for name'; stop
 		[ "$(pg -c 'select count(*) from t9')" = 0 ] || fail "a row went to a door whose certificate was not verified"
 		door; settings doorok localhost "$ca" t9
 		python3 - "$work/doorok.json" "$(port "$run-pg" 5432/tcp)" >"$work/doorplain.json" <<'PY2'
 import json, sys
-s = json.load(open(sys.argv[1])); s["project"]["url"] = f"postgres://127.0.0.1:{sys.argv[2]}/postgres?sslmode=disable"; print(json.dumps(s))
+s = json.load(open(sys.argv[1])); s["destination"]["target_url_public"] = f"postgres://127.0.0.1:{sys.argv[2]}/postgres?sslmode=disable"; print(json.dumps(s))
 PY2
 		start doorplain; says doorplain 'does not support TLS'; stop
 		start doorok; says doorok 'first copy done'; stop
@@ -379,7 +386,7 @@ SQL
 		# Two writers at a time may still meet in a cascade, which MySQL answers with an error no handler catches.
 		writer() { for _ in $(seq "$1"); do my -e "call family(500)" 2>/dev/null || true; done; }
 		writer 18 & writers=($!)
-		at() { pg -c "select coalesce(position -> 'copied' ->> 'table', '') from pheme_agent.place where source = 'fam'"; }
+		at() { pg -c "select coalesce(position -> 'copied' ->> 'table', '') from pheme.place where source = 'fam'"; }
 		midway fam
 		# While it is down one parent goes and another takes its number, its children with it. The binlog names neither's children:
 		# read again over a newer copy, the first would delete the second's.
@@ -411,7 +418,7 @@ SQL
 		# The one place where the program empties tables: killed at each point of it, and started with other settings.
 		family s1; settings s1 localhost "$ca" s1c,s1p
 		dies checked s1
-		[ "$(pg -c "select position is null from pheme_agent.place where source = 's1'")" = t ] || fail "the note was kept without its transaction"
+		[ "$(pg -c "select position is null from pheme.place where source = 's1'")" = t ] || fail "the note was kept without its transaction"
 		pg -c "insert into s1p values (999999, 1)"
 		start s1; says s1 'already has rows in the project'; stop
 		[ "$(count s1p)" = 1 ] || fail "a row that was there is gone"
@@ -435,9 +442,9 @@ SQL
 		settings s3 localhost "$ca" s3p; start s3; says s3 'not the ones this copy began with'; stop; free s3; kept "a table taken out"
 		pair s3x; settings s3 localhost "$ca" s3c,s3p,s3x; : >"$work/s3.log"; start s3; says s3 'was added to this source'; stop; free s3; kept "a table added"
 		sed 's/"name": "s3"/"name": "s3new"/' "$work/s3.was" >"$work/s3new.json"; start s3new; says s3new 'copies into these tables already'; stop; kept "another name"
-		pg -c "create table was as select * from pheme_agent.place where source = 's3'; delete from pheme_agent.place where source in ('s3', 's3new')"
+		pg -c "create table was as select * from pheme.place where source = 's3'; delete from pheme.place where source in ('s3', 's3new')"
 		start s3new; says s3new 'already have rows in the project'; stop; kept "another name, the old one's place deleted"
-		pg -c "insert into pheme_agent.place select * from was"
+		pg -c "insert into pheme.place select * from was"
 		pg -c "create schema elsewhere"; sed 's/"shop": "public"/"shop": "elsewhere"/' "$work/s3.was" >"$work/s3.json"; : >"$work/s3.log"; start s3; says s3 'Put them back'; stop; free s3; kept "another schema"
 		cp "$work/s3.was" "$work/s3.json"
 		my -e "flush logs; do sleep(1)"; my -e "purge binary logs to '$(my -e "show master status" | cut -f1)'"
@@ -487,7 +494,7 @@ SQL
 		no() { # <source> <tables> <what it says>
 			settings "$1" localhost "$ca" "$2"; start "$1"; says "$1" "$3"; stop; }
 		family f1; pg -c "alter table f1c drop constraint f1c_p_fkey"; no f1 f1c,f1p 'alter table \\\\"public\\\\".\\\\"f1c\\\\" add foreign key\|alter table.*f1c.*add foreign key'
-		sql="$(pg -c "select substring(detail from 'alter table.*') from pheme_agent.place where source = 'f1'")"; pg -c "$sql"; free f1; start f1; says f1 'first copy done'; same f1p f1c; stop
+		sql="$(pg -c "select substring(detail from 'alter table.*') from pheme.place where source = 'f1'")"; pg -c "$sql"; free f1; start f1; says f1 'first copy done'; same f1p f1c; stop
 		echo "no key in the project: refused, and the statement it gives works"
 		family f2; pg -c "alter table f2c drop constraint f2c_p_fkey; alter table f2c add foreign key (p) references f2p on delete set null"; no f2 f2c,f2p 'need the same key'
 		family f3; my -e "alter table f3c drop foreign key f3c_ibfk_1"; no f3 f3c,f3p "which MySQL's table has not"
@@ -504,6 +511,13 @@ SQL
 		[ "$(pg -c 'select count(*) from f6c where p = 2')" = 8 ] || fail "children MySQL kept are gone"
 		family f7; settings f7 localhost "$ca" f7c,f7p; start f7; says f7 'first copy done'; sleep 1; my -e "alter table f7c drop foreign key f7c_ibfk_1"; says f7 'the binlog does not say which rows they changed'; stop
 		echo "a key dropped in the project, a parent deleted with the checks off, a key dropped in MySQL: stopped with a sentence, nothing lost"
+		;;
+	remove)
+		# The guide's end, by the owner: the login and its place go, the rows stay. Last, as nothing can copy after it.
+		pair t0; settings leave localhost "$ca" t0; start leave; says leave 'first copy done'; stop
+		pg -c "drop schema pheme cascade" -c "drop owned by copy" -c "drop role copy"
+		[ "$(pg -c "select count(*) from t0")" = 1 ] || fail "the rows went with the login"
+		echo "the owner removed the login and the schema; the rows stay"
 		;;
 	*) fail "unknown step $s" ;;
 	esac

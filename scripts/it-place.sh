@@ -6,7 +6,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stack="$(cd "$here/.." && pwd)"
 cd "$stack"
-name="pheme-agent-$$-pg"
+name="pheme-place-$$-pg"
 trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT
 docker run -d --name "$name" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=pw postgres:19 >/dev/null
 for _ in $(seq 60); do docker exec "$name" pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 0.5; done

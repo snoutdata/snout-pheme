@@ -1,14 +1,26 @@
-//! snout-pheme. One image runs both services, so this binary is its entrypoint:
+//! snout-pheme: the one program of its image. How it is started says what it is.
+//!
+//! With no argument, what the environment says, as in a Cloud pod:
 //!
 //! - `PHEME_PROCESS=core` (or unset): the core, everything read from the environment;
-//! - `PHEME_PROCESS=connect`: the connectors' supervisor (`snout-pheme-connect`, beside this binary);
-//! - `snout-pheme write-credentials`: the host agent's refresher, the S3 credentials JSON on stdin,
+//! - `PHEME_PROCESS=connect`: the supervisor of every connector in `PHEME_CONNECTORS`, each a process of its own.
+//!   It hands them over and runs again as `--supervise` without that variable or `PHEME_API_TOKEN` (`--feed`
+//!   carries them across); `--child <id>` is one connector, its spec and token read from STDIN.
+//!
+//! With one:
+//!
+//! - `snout-pheme <settings.json>`: the source and the destination in the file, with no core and no stored log
+//!   (`connect/settings.rs`); of the environment only `PHEME_LOG` is read;
+//! - `snout-pheme write-credentials`: the host's refresher, the S3 credentials JSON on stdin,
 //!   written whole to `PHEME_AWS_CREDENTIALS_FILE` (the image has no shell to do it with).
 
+use std::future::Future;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use pheme::connect::settings::{self, Settings};
+use pheme::connect::{child, supervisor};
 
 fn credentials_file() -> PathBuf {
 	PathBuf::from(
@@ -68,45 +80,89 @@ fn write_credentials() -> Result<(), String> {
 }
 
 fn main() {
-	if std::env::args().nth(1).as_deref() == Some("write-credentials") {
-		if let Err(e) = write_credentials() {
-			eprintln!("{e}");
-			std::process::exit(1);
+	let args: Vec<String> = std::env::args_os()
+		.skip(1)
+		.map(|a| a.to_string_lossy().into_owned())
+		.collect();
+	let connectors = std::env::var("PHEME_PROCESS").as_deref() == Ok("connect");
+	match args.first().map(String::as_str) {
+		// The hand-over execs, so it runs before any runtime has threads.
+		None if connectors => connect(supervisor::hand_over),
+		None => run("PHEME_LOG", core()),
+		Some("--feed") => connect(supervisor::feed),
+		Some("--supervise") => run("RUST_LOG", or_exit(supervisor::run())),
+		Some("--child") => {
+			let id = args.get(1).map(String::as_str);
+			run("RUST_LOG", or_exit(child::run(id)));
 		}
-		return;
+		Some("write-credentials") => {
+			if let Err(e) = write_credentials() {
+				eprintln!("{e}");
+				std::process::exit(1);
+			}
+		}
+		Some(other) if other.starts_with('-') => {
+			eprintln!("unknown argument {other}; run with a settings file, or with none");
+			std::process::exit(2);
+		}
+		Some(file) => run("PHEME_LOG", from_file(Path::new(file))),
 	}
-	if std::env::var("PHEME_PROCESS").as_deref() == Ok("connect") {
-		let connect = std::env::current_exe()
-			.ok()
-			.and_then(|p| p.parent().map(|d| d.join("snout-pheme-connect")))
-			.unwrap_or_else(|| PathBuf::from("/snout-pheme-connect"));
-		let e = std::process::Command::new(&connect).exec();
-		eprintln!("starting {}: {e}", connect.display());
-		std::process::exit(1);
-	}
-	core();
 }
 
-#[tokio::main]
-async fn core() {
+/// The log on stderr, as the variable `filter` says: `PHEME_LOG`, and `RUST_LOG` for the connectors.
+fn log(filter: &str) {
 	tracing_subscriber::fmt()
 		.with_env_filter(
-			tracing_subscriber::EnvFilter::try_from_env("PHEME_LOG")
-				.unwrap_or_else(|_| "info".into()),
+			tracing_subscriber::EnvFilter::try_from_env(filter).unwrap_or_else(|_| "info".into()),
 		)
 		.json()
 		.with_writer(std::io::stderr)
 		.init();
+}
+
+fn run(filter: &str, work: impl Future<Output = ()>) {
+	log(filter);
+	match tokio::runtime::Runtime::new() {
+		Ok(runtime) => runtime.block_on(work),
+		Err(e) => failed(&format!("starting the runtime: {e}"), 1),
+	}
+}
+
+fn failed(why: &str, code: i32) -> ! {
+	tracing::error!("{why}");
+	std::process::exit(code);
+}
+
+fn connect(work: fn() -> Result<(), String>) {
+	log("RUST_LOG");
+	if let Err(e) = work() {
+		failed(&e, 1);
+	}
+}
+
+async fn or_exit(work: impl Future<Output = Result<(), String>>) {
+	if let Err(e) = work.await {
+		failed(&e, 1);
+	}
+}
+
+async fn from_file(path: &Path) {
+	let result = match Settings::read(path) {
+		Ok(settings) => settings::run(settings).await,
+		Err(e) => Err(e),
+	};
+	if let Err(e) = result {
+		failed(&e, 2);
+	}
+}
+
+async fn core() {
 	let config = match pheme::config::CoreConfig::from_env() {
 		Ok(c) => c,
-		Err(e) => {
-			tracing::error!("{e}");
-			std::process::exit(2);
-		}
+		Err(e) => failed(&e, 2),
 	};
 	if let Err(e) = pheme::run::run(config).await {
-		tracing::error!("{e}");
-		std::process::exit(1);
+		failed(&e.to_string(), 1);
 	}
 }
 

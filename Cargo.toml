@@ -12,20 +12,10 @@ publish = false
 name = "pheme"
 path = "src/lib.rs"
 
-# The core: reads the nodes, keeps the stored log, serves the connectors.
+# One program: the core, the connectors' supervisor, each connector, or what a settings file names (src/bin/pheme.rs).
 [[bin]]
 name = "snout-pheme"
 path = "src/bin/pheme.rs"
-
-# The connectors: a supervisor and one child process per connector.
-[[bin]]
-name = "snout-pheme-connect"
-path = "src/bin/connect.rs"
-
-# The program for a customer's own network: a MySQL there, copied into a project.
-[[bin]]
-name = "snout-pheme-agent"
-path = "src/bin/agent.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs", "io-util", "process"] }

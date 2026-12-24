@@ -25,7 +25,7 @@ pub struct Credentials {
 }
 
 impl Credentials {
-	/// The agent's file (`PHEME_AWS_CREDENTIALS_FILE`): `{accessKeyId, secretAccessKey, sessionToken, expiresAt}`.
+	/// The credentials file (`PHEME_AWS_CREDENTIALS_FILE`): `{accessKeyId, secretAccessKey, sessionToken, expiresAt}`.
 	pub async fn read_file(path: &Path) -> Result<Credentials, String> {
 		let text = tokio::fs::read_to_string(path)
 			.await

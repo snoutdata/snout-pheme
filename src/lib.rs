@@ -2,7 +2,7 @@
 //! delivered by connectors.
 //!
 //! The core (`snout-pheme`) reads the nodes, keeps the log and serves it on 127.0.0.1; the
-//! connectors (`snout-pheme-connect`) are a supervisor and one child process per connector, each
+//! connectors (`PHEME_PROCESS=connect`) are a supervisor and one child process per connector, each
 //! holding only its own secret.
 
 pub mod api;

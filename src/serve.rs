@@ -610,7 +610,7 @@ impl Connector {
 					.collect();
 				let (list, absent, unpublished) = copy.sort_tables(&wanted).await?;
 				if let Some(t) = unpublished.first() {
-					// Its changes after this snapshot would not be read: wait for the agent to add it.
+					// Its changes after this snapshot would not be read: wait for it to be added.
 					copy.finish().await;
 					tracing::warn!(connector = %self.cfg.id, node = %node, table = %t, "not in the stream's publication yet; the first copy waits");
 					copy_waits_shown(
