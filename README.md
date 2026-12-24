@@ -5,7 +5,7 @@ Pheme moves every row change of a database, in order, to where it is needed. It 
 | Way | From | To |
 |---|---|---|
 | **Out** | your SnoutData database or cluster | Amazon SQS, RabbitMQ, a webhook, or another Postgres database |
-| **In** | another database (MySQL today) | your SnoutData database or cluster |
+| **In** | another database | your SnoutData database or cluster |
 
 It is one program. You name a source and a destination, and what you do not name is off. It runs on SnoutData's
 servers, or on yours when the other database cannot be reached from the internet.
@@ -13,7 +13,7 @@ servers, or on yours when the other database cannot be reached from the internet
 ```mermaid
 flowchart LR
     subgraph yours["Your network"]
-        other[("Your other database<br/>MySQL today")] --> in["Pheme"]
+        other[("Your other database")] --> in["Pheme"]
     end
     subgraph snout["SnoutData"]
         cluster[("Your database or cluster")] --> out["Pheme"]
@@ -188,8 +188,7 @@ out, so nothing in that network has to be opened:
 
     docker run -v "$PWD/pheme:/config:ro" snout-pheme /config/settings.json
 
-The file names the two ends, with the settings in the table above. Today the source is `mysql` and the destination
-is `cluster`. There is no core, no stored log and no API here.
+The file names the two ends, each with a kind and its settings from the table above. There is no core, no stored log and no API here.
 
     { "name": "shop",
       "source": { "kind": "mysql", "host": "10.0.0.5", "database": "shop", "tables": ["orders"], "server_id": 88001,
