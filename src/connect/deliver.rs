@@ -11,6 +11,7 @@
 //! arrived (a webhook lane, the first SQS entries, confirmed RabbitMQ messages), it marks them in a
 //! `Progress`, so the retry sends only the rest and per-row order is kept.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
@@ -19,6 +20,7 @@ use std::time::Duration;
 use crate::api_types::{Batch, ChildState, ChildStatus, ConnectorConfig, SetAside};
 use crate::connect::api::{Core, CoreError};
 use crate::event::Event;
+use crate::turns::{SMALL, Turns};
 
 /// Whether a failure is about the events or about the destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,8 @@ pub enum Cause {
 pub struct Refusal {
 	pub text: String,
 	pub cause: Cause,
+	/// The ids of the events it is about, where it is not the whole batch: only those are set aside.
+	pub events: Vec<String>,
 }
 
 impl Refusal {
@@ -46,13 +50,20 @@ impl Refusal {
 		Refusal {
 			text: text.into(),
 			cause: Cause::Event,
+			events: Vec::new(),
 		}
+	}
+
+	/// The same, about these events alone.
+	pub fn of(self, events: Vec<String>) -> Refusal {
+		Refusal { events, ..self }
 	}
 
 	pub fn outage(text: impl Into<String>) -> Refusal {
 		Refusal {
 			text: text.into(),
 			cause: Cause::Outage,
+			events: Vec::new(),
 		}
 	}
 
@@ -60,6 +71,7 @@ impl Refusal {
 		Refusal {
 			text: text.into(),
 			cause: Cause::Waiting,
+			events: Vec::new(),
 		}
 	}
 }
@@ -83,6 +95,19 @@ pub trait Destination {
 	/// Deliver these events, in order. `Ok` once the destination has every one of them; the same
 	/// batch (same `batch_id`) comes again after a refusal.
 	async fn deliver(&mut self, batch_id: &str, events: &[Event]) -> Result<(), Refusal>;
+
+	/// These events were refused together, as often as it takes to set them aside, and which of them it was is not known.
+	/// True: from now on they are sent one by one, in their order. False: they stand and fall together.
+	fn one_by_one(&mut self, _events: &[String]) -> bool {
+		false
+	}
+
+	/// Its last `deliver` was ended before it answered.
+	fn given_up(&mut self) {}
+
+	/// A large batch has ended, whichever way. On return nothing of it is held any more, buffers of connections included:
+	/// the core hears of the end only then, and gives the memory's turn to another connector at once.
+	async fn let_go(&mut self) {}
 }
 
 /// Which events of the current batch a destination already has.
@@ -90,6 +115,8 @@ pub trait Destination {
 pub struct Progress {
 	batch_id: String,
 	done: HashSet<String>,
+	/// Those that go in calls of their own: their call was refused, and not said for which of them.
+	alone: HashSet<String>,
 }
 
 impl Progress {
@@ -98,7 +125,33 @@ impl Progress {
 		if self.batch_id != batch_id {
 			self.batch_id = batch_id.to_string();
 			self.done.clear();
+			self.alone.clear();
 		}
+	}
+
+	pub fn goes_alone(&self, event_id: &str) -> bool {
+		self.alone.contains(event_id)
+	}
+
+	/// For `Destination::one_by_one`.
+	pub fn one_by_one(&mut self, events: &[String]) -> bool {
+		self.alone.extend(events.iter().cloned());
+		true
+	}
+
+	/// Events that could go together, cut so that each that goes alone does. Their order stays.
+	pub fn together<'e>(&self, events: Vec<&'e Event>) -> Vec<Vec<&'e Event>> {
+		let mut out: Vec<Vec<&Event>> = Vec::new();
+		let mut open = false;
+		for e in events {
+			let alone = self.goes_alone(&e.id);
+			match out.last_mut().filter(|_| open && !alone) {
+				Some(some) => some.push(e),
+				None => out.push(vec![e]),
+			}
+			open = !alone;
+		}
+		out
 	}
 
 	pub fn mark(&mut self, event_id: &str) {
@@ -193,6 +246,8 @@ pub enum Outcome {
 	/// The core no longer holds this batch (it restarted meanwhile): nothing was settled, and the
 	/// next batch it gives starts at the last place it saved.
 	Dropped,
+	/// A large one that was not taken: not held while it waits, and to be asked for again.
+	LetGo,
 }
 
 /// The core failing to give a batch is reported from this many times in a row (a restart is not).
@@ -203,6 +258,7 @@ pub async fn run<C: Core, D: Destination>(core: &C, delivery: &Delivery, destina
 	let connector = &delivery.connector;
 	report(core, connector, ChildState::Live, None, 0).await;
 	let mut failures = 0;
+	let mut tried = Tried::default();
 	loop {
 		match core
 			.batch(connector, delivery.max_batch, delivery.wait_ms)
@@ -214,7 +270,16 @@ pub async fn run<C: Core, D: Destination>(core: &C, delivery: &Delivery, destina
 				}
 				failures = 0;
 				if let Some(batch) = batch {
-					deliver_batch(core, delivery, destination, &batch).await;
+					let large = weight(&batch) > SMALL;
+					let settled = attempt(core, delivery, destination, &batch, &mut tried).await;
+					drop(batch);
+					if large {
+						destination.let_go().await;
+					}
+					let ended = settle(core, delivery, settled, &tried).await;
+					if ended == Outcome::LetGo {
+						tokio::time::sleep(delivery.backoff.after(tried.since)).await;
+					}
 				}
 			}
 			Err(e) => {
@@ -237,77 +302,182 @@ pub async fn deliver_batch<C: Core, D: Destination>(
 	destination: &mut D,
 	batch: &Batch,
 ) -> Outcome {
+	let mut tried = Tried::default();
+	let settled = attempt(core, delivery, destination, batch, &mut tried).await;
+	settle(core, delivery, settled, &tried).await
+}
+
+fn weight(batch: &Batch) -> usize {
+	batch.events.iter().map(Event::weight).sum()
+}
+
+/// What the core is to be told of an attempt, once nothing of the batch is held.
+#[derive(Debug)]
+enum Settled {
+	Delivered,
+	SetAside(SetAside),
+	/// A large one that was not taken, and why.
+	Refused(ChildState, String),
+}
+
+async fn settle<C: Core>(
+	core: &C,
+	delivery: &Delivery,
+	settled: Settled,
+	tried: &Tried,
+) -> Outcome {
 	let connector = &delivery.connector;
-	let events: Vec<Event> = batch
-		.events
-		.iter()
-		.filter(|e| !e.is_marker())
-		.map(|e| {
+	let attempts = tried.attempts;
+	match settled {
+		Settled::Delivered => {
+			let told = until_told(core, delivery, "acknowledging a batch", || {
+				core.ack(connector, &tried.batch_id)
+			})
+			.await;
+			if attempts > 0 {
+				report(core, connector, ChildState::Live, None, 0).await;
+			}
+			if told {
+				Outcome::Delivered {
+					attempts: attempts + 1,
+				}
+			} else {
+				Outcome::Dropped
+			}
+		}
+		Settled::SetAside(aside) => {
+			let told = until_told(core, delivery, "setting a batch aside", || {
+				core.set_aside(connector, &aside)
+			})
+			.await;
+			report(core, connector, ChildState::Live, None, 0).await;
+			if told {
+				Outcome::SetAside { attempts }
+			} else {
+				Outcome::Dropped
+			}
+		}
+		Settled::Refused(state, why) => {
+			report(core, connector, state, Some(why), attempts).await;
+			Outcome::LetGo
+		}
+	}
+}
+
+/// What is known of a batch over its attempts. A large one is not held between two of them: it is let go, and asked for again.
+#[derive(Debug, Default)]
+struct Tried {
+	batch_id: String,
+	/// Every failure, for the status; and the destination's refusals of these events alone, for `set_aside_after`.
+	attempts: u32,
+	refusals: u32,
+	/// Failures since the last thing set aside: the wait between two.
+	since: u32,
+	/// Those refused often enough already, in a call with others: refused alone, they are set aside at once.
+	suspects: Vec<String>,
+	/// What is set aside of it, and why. The rest is delivered first, then both are told in one call.
+	aside: Vec<String>,
+	why: String,
+}
+
+async fn attempt<C: Core, D: Destination>(
+	core: &C,
+	delivery: &Delivery,
+	destination: &mut D,
+	batch: &Batch,
+	tried: &mut Tried,
+) -> Settled {
+	let bytes = weight(batch);
+	let large = bytes > SMALL;
+	if tried.batch_id != batch.batch_id {
+		*tried = Tried {
+			batch_id: batch.batch_id.clone(),
+			..Tried::default()
+		};
+	}
+	let connector = &delivery.connector;
+	// As they came, not copied: a batch may be large.
+	let as_is = !delivery.keys_only && !batch.events.iter().any(Event::is_marker);
+	let mut events: Cow<'_, [Event]> = if as_is {
+		Cow::Borrowed(&batch.events)
+	} else {
+		let left = batch.events.iter().filter(|e| !e.is_marker());
+		left.map(|e| {
 			if delivery.keys_only {
 				e.keys_only()
 			} else {
 				e.clone()
 			}
 		})
-		.collect();
-	// Every failure, for the wait between two and the status; and the destination's refusals of these
-	// events alone, for `set_aside_after`.
-	let mut attempts = 0;
-	let mut refusals = 0;
+		.collect()
+	};
+	if !tried.aside.is_empty() {
+		events.to_mut().retain(|e| !tried.aside.contains(&e.id));
+	}
 	loop {
 		let result = if events.is_empty() {
 			Ok(())
 		} else {
-			destination.deliver(&batch.batch_id, &events).await
+			let time = Turns::time(bytes);
+			let sent = destination.deliver(&batch.batch_id, &events);
+			match tokio::time::timeout(if large { time } else { Duration::MAX }, sent).await {
+				Ok(result) => result,
+				// The others wait for the memory this batch takes.
+				Err(_) => {
+					destination.given_up();
+					Err(Refusal::outage(format!(
+						"it did not take a batch of {} MB within {} s",
+						bytes.div_ceil(1 << 20),
+						time.as_secs()
+					)))
+				}
+			}
 		};
 		let refusal = match result {
-			Ok(()) => {
-				let told = until_told(core, delivery, "acknowledging a batch", || {
-					core.ack(connector, &batch.batch_id)
-				})
-				.await;
-				if attempts > 0 {
-					report(core, connector, ChildState::Live, None, 0).await;
-				}
-				return if told {
-					Outcome::Delivered {
-						attempts: attempts + 1,
-					}
-				} else {
-					Outcome::Dropped
-				};
+			Ok(()) if !tried.aside.is_empty() => {
+				return Settled::SetAside(SetAside {
+					batch_id: batch.batch_id.clone(),
+					event_ids: tried.aside.clone(),
+					error: tried.why.clone(),
+				});
 			}
+			Ok(()) => return Settled::Delivered,
 			Err(refusal) => refusal,
 		};
-		attempts += 1;
+		tried.attempts += 1;
+		tried.since += 1;
 		tracing::warn!(
 			connector = %connector,
 			batch = %batch.batch_id,
-			attempts,
+			attempts = tried.attempts,
 			cause = ?refusal.cause,
 			error = %refusal,
 			"the destination did not take a batch"
 		);
 		if refusal.cause == Cause::Event {
-			refusals += 1;
-			if after_failure(refusals, delivery.set_aside_after, &delivery.backoff)
-				== Next::SetAside
+			tried.refusals += 1;
+			let alone = matches!(&refusal.events[..], [one] if tried.suspects.contains(one));
+			if alone && delivery.set_aside_after.is_some()
+				|| after_failure(tried.refusals, delivery.set_aside_after, &delivery.backoff)
+					== Next::SetAside
 			{
-				let set_aside = SetAside {
-					batch_id: batch.batch_id.clone(),
-					event_ids: events.iter().map(|e| e.id.clone()).collect(),
-					error: refusal.text.clone(),
-				};
-				let told = until_told(core, delivery, "setting a batch aside", || {
-					core.set_aside(connector, &set_aside)
-				})
-				.await;
-				report(core, connector, ChildState::Live, None, 0).await;
-				return if told {
-					Outcome::SetAside { attempts }
+				if refusal.events.len() > 1 && destination.one_by_one(&refusal.events) {
+					tried.suspects.extend(refusal.events);
+					continue;
+				}
+				let ids = if refusal.events.is_empty() {
+					events.iter().map(|e| e.id.clone()).collect()
 				} else {
-					Outcome::Dropped
+					refusal.events
 				};
+				events.to_mut().retain(|e| !ids.contains(&e.id));
+				tried.aside.extend(ids);
+				if !tried.why.is_empty() {
+					tried.why.push_str("; ");
+				}
+				tried.why.push_str(&refusal.text);
+				(tried.refusals, tried.since) = (0, 0);
+				continue;
 			}
 		}
 		let state = if refusal.cause == Cause::Waiting {
@@ -315,8 +485,11 @@ pub async fn deliver_batch<C: Core, D: Destination>(
 		} else {
 			ChildState::Retrying
 		};
-		report(core, connector, state, Some(refusal.text), attempts).await;
-		tokio::time::sleep(delivery.backoff.after(attempts)).await;
+		if large {
+			return Settled::Refused(state, refusal.text);
+		}
+		report(core, connector, state, Some(refusal.text), tried.attempts).await;
+		tokio::time::sleep(delivery.backoff.after(tried.since)).await;
 	}
 }
 
@@ -400,6 +573,8 @@ mod tests {
 		calls: RefCell<Vec<String>>,
 		/// What the next acks and set-asides answer, in order; then success.
 		answers: RefCell<Vec<CoreError>>,
+		/// What it gives, in order; then nothing.
+		batches: RefCell<std::collections::VecDeque<Batch>>,
 	}
 
 	impl FakeCore {
@@ -415,7 +590,11 @@ mod tests {
 
 	impl Core for FakeCore {
 		async fn batch(&self, _: &str, _: u32, _: u64) -> Result<Option<Batch>, CoreError> {
-			Ok(None)
+			let next = self.batches.borrow_mut().pop_front();
+			if next.is_none() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			Ok(next)
 		}
 
 		async fn ack(&self, _: &str, batch_id: &str) -> Result<(), CoreError> {
@@ -477,6 +656,7 @@ mod tests {
 			unchanged: Vec::new(),
 			source: Source::Project,
 			marker: None,
+			more: false,
 		}
 	}
 
@@ -574,6 +754,151 @@ mod tests {
 				"set-aside b1 home/0000000000000001/0,home/0000000000000001/2 no",
 				"status Live 0"
 			]
+		);
+	}
+
+	/// The core gives the memory's turn to another connector as soon as it hears that a large batch has ended: it hears it
+	/// only once nothing of the batch is held.
+	#[tokio::test]
+	async fn a_large_batch_is_let_go_before_the_core_hears_of_it() {
+		struct Holds<'a>(&'a FakeCore, u32);
+		impl Destination for Holds<'_> {
+			async fn deliver(&mut self, _: &str, _: &[Event]) -> Result<(), Refusal> {
+				self.0.calls.borrow_mut().push("deliver".into());
+				self.1 += 1;
+				if self.1 == 1 {
+					return Err(Refusal::outage("away".to_string()));
+				}
+				Ok(())
+			}
+			async fn let_go(&mut self) {
+				self.0.calls.borrow_mut().push("let go".into());
+			}
+		}
+		let core = FakeCore::default();
+		core.batches.borrow_mut().extend([large(), large()]);
+		let mut dest = Holds(&core, 0);
+		let delivery = delivery(None);
+		let ends = run(&core, &delivery, &mut dest);
+		assert!(
+			tokio::time::timeout(Duration::from_millis(300), ends)
+				.await
+				.is_err()
+		);
+		let calls: Vec<String> = core.calls.borrow().iter().take(7).cloned().collect();
+		assert_eq!(
+			calls,
+			vec![
+				"status Live 0",
+				"deliver",
+				"let go",
+				"status Retrying 1",
+				"deliver",
+				"let go",
+				"ack b1"
+			]
+		);
+	}
+
+	fn large() -> Batch {
+		let mut e = event(0, Op::Insert);
+		e.after = Some(
+			[("body".to_string(), "x".repeat(SMALL + 1).into())]
+				.into_iter()
+				.collect(),
+		);
+		Batch {
+			events: vec![e],
+			..batch()
+		}
+	}
+
+	/// Two transactions of a batch are refused, each with its own words: only their events are set aside, all of them,
+	/// and the rest is delivered before that is told.
+	#[tokio::test]
+	async fn only_the_refused_transactions_are_set_aside() {
+		struct Refuses(Vec<String>);
+		impl Destination for Refuses {
+			async fn deliver(&mut self, _: &str, events: &[Event]) -> Result<(), Refusal> {
+				let of = |lsn: &str| -> Vec<String> {
+					let all = events.iter().filter(|e| e.lsn == lsn);
+					all.map(|e| e.id.clone()).collect()
+				};
+				for bad in ["0/1", "0/3"] {
+					let ids = of(bad);
+					if !ids.is_empty() {
+						return Err(Refusal {
+							events: ids,
+							..Refusal::event(format!("no to {bad}"))
+						});
+					}
+				}
+				self.0.extend(events.iter().map(|e| e.id.clone()));
+				Ok(())
+			}
+		}
+		let at = |lsn: &str, seq: u32| Event {
+			id: format!("{lsn}:{seq}"),
+			lsn: lsn.into(),
+			..event(seq, Op::Insert)
+		};
+		let core = FakeCore::default();
+		let mut dest = Refuses(Vec::new());
+		let mut batch = batch();
+		batch.events = vec![at("0/1", 0), at("0/1", 1), at("0/2", 0), at("0/3", 0)];
+		let outcome = deliver_batch(&core, &delivery(Some(1)), &mut dest, &batch).await;
+		assert_eq!(outcome, Outcome::SetAside { attempts: 2 });
+		assert_eq!(dest.0, vec!["0/2:0"]);
+		assert_eq!(
+			core.calls.into_inner(),
+			vec![
+				"set-aside b1 0/1:0,0/1:1,0/3:0 no to 0/1; no to 0/3",
+				"status Live 0"
+			]
+		);
+	}
+
+	/// A call of three is refused, and not for which: after the refusals it takes, each goes alone, and only the bad one is
+	/// set aside. Its neighbours arrive once each, in order.
+	#[tokio::test]
+	async fn a_refused_calls_events_go_one_by_one() {
+		struct Calls(Progress, Vec<String>, u32);
+		impl Destination for Calls {
+			async fn deliver(&mut self, batch_id: &str, events: &[Event]) -> Result<(), Refusal> {
+				self.0.begin(batch_id);
+				for call in self.0.together(self.0.pending(events)) {
+					self.2 += 1;
+					let ids: Vec<String> = call.iter().map(|e| e.id.clone()).collect();
+					if ids.iter().any(|id| id == "bad") {
+						return Err(Refusal::event("422").of(ids));
+					}
+					ids.iter().for_each(|id| self.0.mark(id));
+					self.1.extend(ids);
+				}
+				Ok(())
+			}
+
+			fn one_by_one(&mut self, events: &[String]) -> bool {
+				self.0.one_by_one(events)
+			}
+		}
+		let at = |id: &str| Event {
+			id: id.into(),
+			..event(0, Op::Insert)
+		};
+		let core = FakeCore::default();
+		let mut dest = Calls(Progress::default(), Vec::new(), 0);
+		let mut batch = batch();
+		batch.events = vec![at("a"), at("bad"), at("c")];
+		let outcome = deliver_batch(&core, &delivery(Some(2)), &mut dest, &batch).await;
+		assert_eq!(outcome, Outcome::SetAside { attempts: 3 });
+		assert_eq!(dest.1, vec!["a", "c"]);
+		// Twice together, then a, bad, and c.
+		assert_eq!(dest.2, 5);
+		let told = core.calls.into_inner();
+		assert!(
+			told.contains(&"set-aside b1 bad 422".to_string()),
+			"{told:?}"
 		);
 	}
 

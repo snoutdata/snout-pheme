@@ -7,24 +7,28 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
+use tokio::io::AsyncReadExt;
 
 use crate::api_types::{Ack, ChildStatus, PipelineStatus, SetAside, SourceEvents, Status};
+use crate::restarts::{self, Restarts};
 use crate::serve::Connector;
 use crate::source::{self, SourceSlot};
 use crate::status;
+use crate::turns::{Given, Kept};
 
 pub struct Api {
 	pub token: String,
 	pub connectors: HashMap<String, Arc<Connector>>,
 	pub sources: HashMap<String, SourceSlot>,
 	pub status: Arc<status::Board>,
+	pub restarts: Arc<Restarts>,
 }
 
 type Shared = Arc<Api>;
@@ -106,8 +110,56 @@ async fn batch(
 	let max = q.max.unwrap_or(c.cfg.max_batch as usize);
 	let wait = Duration::from_millis(q.wait_ms.unwrap_or(20_000).min(60_000));
 	match c.batch(max, wait).await {
-		Ok(Some(b)) => Json(b).into_response(),
+		Ok(Some(Given::Memory(b))) => Json(&*b).into_response(),
+		Ok(Some(Given::Disk(kept))) => match from_disk(kept).await {
+			Ok(response) => response,
+			Err(e) => error(
+				StatusCode::SERVICE_UNAVAILABLE,
+				format!("reading the batch back: {e}"),
+			),
+		},
 		Ok(None) => StatusCode::NO_CONTENT.into_response(),
+		Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e),
+	}
+}
+
+/// A batch as it is on the disk, a little at a time.
+async fn from_disk(kept: Arc<Kept>) -> std::io::Result<Response> {
+	let file = tokio::fs::File::open(&kept.path).await?;
+	let length = kept.bytes;
+	let pieces = futures_util::stream::try_unfold((file, kept), |(mut file, kept)| async move {
+		let mut some = bytes::BytesMut::with_capacity(64 * 1024);
+		let n = file.read_buf(&mut some).await?;
+		Ok::<_, std::io::Error>((n > 0).then(|| (some.freeze(), (file, kept))))
+	});
+	let body = axum::body::Body::from_stream(pieces);
+	let headers = [
+		(header::CONTENT_TYPE, "application/json".to_string()),
+		(header::CONTENT_LENGTH, length.to_string()),
+	];
+	Ok((headers, body).into_response())
+}
+
+/// Whether a batch is still this connector's to write.
+async fn still(
+	State(api): State<Shared>,
+	headers: HeaderMap,
+	Path(id): Path<String>,
+	Json(body): Json<Ack>,
+) -> Response {
+	guard!(api, headers, id);
+	let Some(c) = api.connectors.get(&id) else {
+		return error(
+			StatusCode::NOT_FOUND,
+			format!("no destination connector {id}"),
+		);
+	};
+	match c.still(&body.batch_id).await {
+		Ok(true) => StatusCode::NO_CONTENT.into_response(),
+		Ok(false) => error(
+			StatusCode::CONFLICT,
+			"that batch is not the one outstanding",
+		),
 		Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e),
 	}
 }
@@ -181,6 +233,21 @@ async fn child_status(
 	error(StatusCode::NOT_FOUND, format!("no connector {id}"))
 }
 
+/// When the connector's processes before this one ended, in seconds since 1970.
+async fn ended(
+	State(api): State<Shared>,
+	headers: HeaderMap,
+	Path(id): Path<String>,
+	Json(times): Json<Vec<i64>>,
+) -> Response {
+	guard!(api, headers, id);
+	if !api.connectors.contains_key(&id) && !api.sources.contains_key(&id) {
+		return error(StatusCode::NOT_FOUND, format!("no connector {id}"));
+	}
+	api.restarts.connector(&id, &times, restarts::seconds());
+	StatusCode::NO_CONTENT.into_response()
+}
+
 async fn source_events(
 	State(api): State<Shared>,
 	headers: HeaderMap,
@@ -230,6 +297,7 @@ async fn status_all(State(api): State<Shared>, headers: HeaderMap) -> Response {
 			p.connectors.push(c.status().await);
 		}
 	}
+	api.restarts.tell(&mut pipelines, restarts::seconds());
 	let (used, budget) = api.status.local().await;
 	Json(Status {
 		pipelines,
@@ -248,6 +316,8 @@ pub fn router(api: Arc<Api>) -> axum::Router {
 		.route("/v1/connectors/{id}/batch", get(batch))
 		.route("/v1/connectors/{id}/ack", post(ack))
 		.route("/v1/connectors/{id}/set-aside", post(set_aside))
+		.route("/v1/connectors/{id}/still", post(still))
+		.route("/v1/connectors/{id}/ended", post(ended))
 		.route("/v1/connectors/{id}/status", post(child_status))
 		// A push may carry rows far past axum's 2 MB default (a MySQL longblob): one row too big for the
 		// default would stop the source for good.

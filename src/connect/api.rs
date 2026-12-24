@@ -84,7 +84,7 @@ impl CoreClient {
 		timeout: Duration,
 	) -> Result<Option<T>, CoreError> {
 		let away = |e: reqwest::Error| CoreError::Away(format!("the core: {e}"));
-		let response = request
+		let mut response = request
 			.bearer_auth(&self.token)
 			.timeout(timeout)
 			.send()
@@ -94,11 +94,19 @@ impl CoreClient {
 		if status == StatusCode::NO_CONTENT {
 			return Ok(None);
 		}
-		let text = response.text().await.map_err(away)?;
+		// In one buffer of its size: a batch may be one row of many megabytes.
+		let size = response.content_length().unwrap_or(0);
+		let mut text = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(1 << 30));
+		while let Some(some) = response.chunk().await.map_err(away)? {
+			text.extend_from_slice(&some);
+		}
 		if !status.is_success() {
 			let why = format!(
 				"the core answered {status}: {}",
-				text.chars().take(300).collect::<String>()
+				String::from_utf8_lossy(&text)
+					.chars()
+					.take(300)
+					.collect::<String>()
 			);
 			return Err(match status {
 				StatusCode::CONFLICT => CoreError::Conflict(why),
@@ -106,10 +114,10 @@ impl CoreClient {
 				_ => CoreError::Refused(why),
 			});
 		}
-		if text.trim().is_empty() {
+		if text.trim_ascii().is_empty() {
 			return Ok(None);
 		}
-		serde_json::from_str(&text)
+		serde_json::from_slice(&text)
 			.map(Some)
 			.map_err(|e| CoreError::Refused(format!("the core's answer: {e}")))
 	}
@@ -119,6 +127,21 @@ impl CoreClient {
 		self.call::<serde_json::Value>(request, Duration::from_secs(30))
 			.await
 			.map(|_| ())
+	}
+
+	/// Whether a batch is still this connector's to write (`lease.rs`).
+	pub async fn still(&self, connector: &str, batch_id: &str) -> Result<(), CoreError> {
+		let ack = Ack {
+			batch_id: batch_id.to_string(),
+		};
+		self.post(&format!("/v1/connectors/{connector}/still"), &ack)
+			.await
+	}
+
+	/// When this connector's processes before this one ended.
+	pub async fn ended(&self, connector: &str, times: &[i64]) -> Result<(), CoreError> {
+		self.post(&format!("/v1/connectors/{connector}/ended"), &times)
+			.await
 	}
 
 	/// A source's own connection to the core.

@@ -173,8 +173,14 @@ mod tests {
 	/// S3's checksum header: base64 of the digest, not its hex (the empty body's, and "abc"'s).
 	#[test]
 	fn sha256_base64_is_the_checksum_header() {
-		assert_eq!(sha256_base64(b""), "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=");
-		assert_eq!(sha256_base64(b"abc"), "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
+		assert_eq!(
+			sha256_base64(b""),
+			"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+		);
+		assert_eq!(
+			sha256_base64(b"abc"),
+			"ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+		);
 	}
 
 	/// AWS's documented example (the S3 "GET Object" example of the SigV4 header-based docs).

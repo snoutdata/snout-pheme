@@ -227,6 +227,11 @@ pub struct ConnectorStatus {
 	/// Rows its first copies have delivered, every node and table (the stuck-copy alert reads it).
 	#[serde(default)]
 	pub copied_rows: u64,
+	/// How long ago the oldest change it has not delivered was stored, which is what retention counts from (a
+	/// change may be far older than its storing: `delay_ms`). 0: nothing stored waits for it. None: not known, or
+	/// a first copy is being made, whose changes retention keeps. Past any retention when some are gone already.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub oldest_stored_ms: Option<u64>,
 }
 
 #[cfg(test)]

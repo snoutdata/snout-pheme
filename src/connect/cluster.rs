@@ -12,20 +12,27 @@
 //! The default target, the project's own `<ref>.db.snoutdata.com`, is the router's public address, so
 //! it needs no exception.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::types::{IsNull, ToSql, Type, to_sql_checked};
+use tokio_postgres::{Client, Statement};
 
 use crate::api_types::ConnectorSpec;
 use crate::connect::address;
+use crate::connect::api::CoreClient;
 use crate::connect::deliver::{Cause, Destination, Progress, Refusal};
 use crate::connect::order::{empties, key_changed};
+use crate::connect::place::{Call, PREPARED_MOST, in_order};
 use crate::connect::{parse, quote_ident};
 use crate::event::{Event, Op, Source};
+use crate::lease::HOLDS;
+use crate::positions::quote_literal;
 
 #[derive(Debug, Deserialize)]
 struct Settings {
@@ -50,11 +57,19 @@ pub struct Cluster {
 	target: String,
 	schema_map: BTreeMap<String, String>,
 	client: Option<Client>,
+	core: CoreClient,
+	id: String,
+	/// The target's clock, read before the core last said that the batch is this connector's, and when that was here.
+	clock: Option<(String, Instant)>,
+	/// The connection's own task: its buffers are gone when it has ended.
+	connection: Option<tokio::task::JoinHandle<()>>,
+	/// Statements kept ready on this connection.
+	prepared: HashMap<String, Statement>,
 	progress: Progress,
 }
 
 impl Cluster {
-	pub fn new(spec: &ConnectorSpec) -> Result<Cluster, String> {
+	pub fn new(spec: &ConnectorSpec, core: CoreClient) -> Result<Cluster, String> {
 		let settings: Settings = parse("cluster settings", &spec.settings)?;
 		let secret: Secret = parse("cluster secret", &spec.secret)?;
 		let mut config: tokio_postgres::Config = settings
@@ -78,26 +93,100 @@ impl Cluster {
 			.password(&secret.password)
 			.application_name("snout-pheme");
 		Ok(Cluster {
+			core,
+			id: spec.id.clone(),
+			clock: None,
 			config,
 			host,
 			port,
 			target: address::shown(&settings.target_url_public),
 			schema_map: settings.schema_map,
 			client: None,
+			connection: None,
+			prepared: HashMap::new(),
 			progress: Progress::default(),
 		})
 	}
 
 	async fn client(&mut self) -> Result<&mut Client, Refusal> {
 		if self.client.as_ref().is_none_or(Client::is_closed) {
-			let client = dial(&self.config, &self.host, self.port)
+			let (client, connection) = dialed(&self.config, &self.host, self.port)
 				.await
 				.map_err(|e| Refusal::outage(format!("connecting to {}: {e}", self.target)))?;
 			self.client = Some(client);
+			self.connection = Some(connection);
+			self.prepared.clear();
 		}
 		self.client
 			.as_mut()
 			.ok_or_else(|| Refusal::outage("no connection".to_string()))
+	}
+
+	/// From when, by the target's clock, the time runs in which this may be committed. Past a third of it the clock is read
+	/// again, and the core asked again.
+	async fn until(&mut self, batch_id: &str) -> Result<Until, Refusal> {
+		// To see the fault that this is for.
+		if cfg!(debug_assertions) && std::env::var_os("PHEME_TEST_NO_LEASE").is_some() {
+			return Ok(Until("infinity".into()));
+		}
+		let old = |clock: &(String, Instant)| clock.1.elapsed() > HOLDS / 3;
+		if self.clock.as_ref().is_none_or(old) {
+			self.clock = None;
+			let read = Instant::now();
+			let row = self
+				.client()
+				.await?
+				.query_one("select clock_timestamp()::text", &[])
+				.await;
+			let row = row.map_err(|e| {
+				self.client = None;
+				Refusal::outage(format!("reading the target's clock: {}", said(&e)))
+			})?;
+			match self.core.still(&self.id, batch_id).await {
+				Ok(()) => self.clock = Some((row.get(0), read)),
+				Err(e) => {
+					return Err(Refusal::outage(format!(
+						"asking whether the batch is still to be written: {e}"
+					)));
+				}
+			}
+		}
+		let clock = self.clock.as_ref().map(|c| c.0.clone());
+		Ok(Until(clock.unwrap_or_default()))
+	}
+
+	/// Whether the target took all of these in one transaction.
+	async fn together(&mut self, batch_id: &str, events: &[Event]) -> Result<bool, Refusal> {
+		let mut made: Vec<Written<'_>> = Vec::new();
+		for e in events {
+			// One by one, the refused one is known.
+			let Ok(some) = statements(&self.table(e), e) else {
+				return Ok(false);
+			};
+			made.extend(some);
+		}
+		self.client().await?;
+		let until = self.until(batch_id).await?;
+		held_for_a_test(&made).await;
+		let Some(client) = &self.client else {
+			return Ok(false);
+		};
+		match apply_together(
+			client,
+			events.iter().map(Event::weight).sum(),
+			&mut self.prepared,
+			&made,
+			&until,
+		)
+		.await
+		{
+			Ok(()) => Ok(true),
+			Err(e) => {
+				tracing::info!(target = %self.target, error = %said(&e), "the batch was not taken as one; its transactions go one by one");
+				self.client = None;
+				Ok(false)
+			}
+		}
 	}
 
 	/// For a message: as a person writes it.
@@ -118,6 +207,15 @@ pub async fn dial(
 	host: &str,
 	port: u16,
 ) -> Result<Client, String> {
+	Ok(dialed(config, host, port).await?.0)
+}
+
+/// The same, with the task that carries the connection.
+async fn dialed(
+	config: &tokio_postgres::Config,
+	host: &str,
+	port: u16,
+) -> Result<(Client, tokio::task::JoinHandle<()>), String> {
 	#[cfg_attr(not(debug_assertions), allow(unused_mut))]
 	let mut roots = rustls::RootCertStore {
 		roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -147,30 +245,78 @@ pub async fn dial(
 		.connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
 		.await
 		.map_err(|e| said(&e))?;
-	tokio::spawn(async move {
+	let connection = tokio::spawn(async move {
 		if let Err(e) = connection.await {
 			tracing::warn!(error = %e, "the target's connection ended");
 		}
 	});
-	Ok(client)
+	Ok((client, connection))
 }
 
 impl Destination for Cluster {
+	fn given_up(&mut self) {
+		self.client = None;
+	}
+
+	/// A connection keeps buffers as large as the most it has carried, until its task has ended. One whose target does not
+	/// answer would still try to send them: it is ended.
+	async fn let_go(&mut self) {
+		self.client = None;
+		if let Some(mut connection) = self.connection.take()
+			&& tokio::time::timeout(CLOSES, &mut connection).await.is_err()
+		{
+			connection.abort();
+			let _ = connection.await;
+		}
+	}
+
 	async fn deliver(&mut self, batch_id: &str, events: &[Event]) -> Result<(), Refusal> {
 		self.progress.begin(batch_id);
-		let pending: Vec<Event> = self.progress.pending(events).into_iter().cloned().collect();
+		let pending = self.progress.pending(events);
+		let pending: Cow<'_, [Event]> = if pending.len() == events.len() {
+			Cow::Borrowed(events)
+		} else {
+			pending.into_iter().cloned().collect()
+		};
+		// The whole batch as one transaction, its statements sent without waiting for each: few trips, however far the target
+		// is. When it is refused, nothing of it is there, and its transactions go one by one, so the refused one is known.
+		if !pending.is_empty() && self.together(batch_id, &pending).await? {
+			for e in pending.iter() {
+				self.progress.mark(&e.id);
+			}
+			return Ok(());
+		}
 		for transaction in transactions(&pending) {
-			let mut made: Vec<(String, Option<Value>)> = Vec::new();
+			let mut made: Vec<Written<'_>> = Vec::new();
 			// Whose statement each one is.
 			let mut of: Vec<&Event> = Vec::new();
+			let ids = || transaction.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
 			for e in transaction {
-				made.extend(statements(&self.table(e), e)?);
+				let some = statements(&self.table(e), e).map_err(|refusal| Refusal {
+					events: ids(),
+					..refusal
+				})?;
+				made.extend(some);
 				of.resize(made.len(), e);
 			}
+			let until = self.until(batch_id).await?;
 			let client = self.client().await?;
-			let result = apply(client, &made).await;
+			let result = apply(
+				client,
+				transaction.iter().map(Event::weight).sum(),
+				&made,
+				&until,
+			)
+			.await;
 			if let Err((at, e)) = result {
 				self.client = None;
+				self.clock = None;
+				if at.is_none() && e.code() == Some(&SqlState::DIVISION_BY_ZERO) {
+					return Err(Refusal::outage(format!(
+						"writing a transaction took longer than the {} s it has",
+						HOLDS.as_secs()
+					)));
+				}
 				if let Some(event) = at.and_then(|i| of.get(i))
 					&& let Some(text) = target_lacks(
 						&self.shown_table(event),
@@ -181,9 +327,14 @@ impl Destination for Cluster {
 					return Err(Refusal::outage(text));
 				}
 				let first = transaction.first().map(|e| e.id.as_str()).unwrap_or("");
+				let refused = at
+					.and_then(|i| of.get(i))
+					.map(|e| format!(", refused at {} of {}", e.id, self.shown_table(e)))
+					.unwrap_or_default();
 				return Err(Refusal {
-					text: format!("applying the transaction of {first}: {}", said(&e)),
+					text: format!("applying the transaction of {first}{refused}: {}", said(&e)),
 					cause: cause(e.code().map(SqlState::code)),
+					events: ids(),
 				});
 			}
 			for e in transaction {
@@ -193,6 +344,9 @@ impl Destination for Cluster {
 		Ok(())
 	}
 }
+
+/// How long a connection has to end by itself.
+const CLOSES: Duration = Duration::from_secs(1);
 
 /// The target's name for an event's table.
 pub fn target_table(schema_map: &BTreeMap<String, String>, e: &Event) -> String {
@@ -251,21 +405,133 @@ pub fn target_lacks(
 	}
 }
 
+/// The row a statement takes as `$1` (json): the event's own where it can be, since it may be of many megabytes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Taken<'e>(Cow<'e, Map<String, Value>>);
+
+/// A statement and the row it takes.
+pub type Written<'e> = (String, Option<Taken<'e>>);
+
+impl ToSql for Taken<'_> {
+	fn to_sql(
+		&self,
+		ty: &Type,
+		out: &mut bytes::BytesMut,
+	) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+		// Its size at once: a buffer that grows holds the old one beside the new.
+		out.reserve(crate::event::json_len(&*self.0)? + 16);
+		tokio_postgres::types::Json(&*self.0).to_sql(ty, out)
+	}
+
+	fn accepts(ty: &Type) -> bool {
+		<tokio_postgres::types::Json<&Map<String, Value>> as ToSql>::accepts(ty)
+	}
+
+	to_sql_checked!();
+}
+
+/// How a transaction of about this many bytes begins. A connector that is killed while its network is away leaves its
+/// transaction open at the target, which holds the rows' locks and is not told: the next connector would wait behind it
+/// for as long as the target keeps a dead connection (two hours, as systems come). So the target ends it after a minute of
+/// silence, and a second more for every 125 KB: one that is alive and slow, in the middle of a large row, stays. Where the
+/// target's system notices a dead connection itself, it is sooner.
+fn begin_sql(bytes: usize) -> String {
+	format!(
+		"START TRANSACTION; set local tcp_keepalives_idle = 10; set local tcp_keepalives_interval = 10; \
+		 set local tcp_keepalives_count = 3; set local idle_in_transaction_session_timeout = '{}s'",
+		60 + bytes / 125_000
+	)
+}
+
 /// All of the statements or none; an error has the place of the statement it is of, if it is one's.
 async fn apply(
-	client: &mut Client,
-	statements: &[(String, Option<Value>)],
+	client: &Client,
+	bytes: usize,
+	statements: &[Written<'_>],
+	until: &Until,
 ) -> Result<(), (Option<usize>, tokio_postgres::Error)> {
-	let tx = client.transaction().await.map_err(|e| (None, e))?;
+	client
+		.batch_execute(&begin_sql(bytes))
+		.await
+		.map_err(|e| (None, e))?;
 	for (i, (sql, row)) in statements.iter().enumerate() {
 		match row {
-			Some(row) => tx.execute(sql.as_str(), &[row]).await,
-			None => tx.execute(sql.as_str(), &[]).await,
+			Some(row) => client.execute(sql.as_str(), &[row]).await,
+			None => client.execute(sql.as_str(), &[]).await,
 		}
 		.map_err(|e| (Some(i), e))?;
 	}
-	tx.commit().await.map_err(|e| (None, e))
+	// Every answer was read before: a transaction that failed does not get here.
+	commit(client, until).await.map_err(|e| (None, e))
 }
+
+async fn apply_together(
+	client: &Client,
+	bytes: usize,
+	prepared: &mut HashMap<String, Statement>,
+	statements: &[Written<'_>],
+	until: &Until,
+) -> Result<(), tokio_postgres::Error> {
+	if prepared.len() >= PREPARED_MOST {
+		prepared.clear();
+	}
+	for (sql, _) in statements {
+		if !prepared.contains_key(sql) {
+			let ready = client.prepare(sql).await?;
+			prepared.insert(sql.clone(), ready);
+		}
+	}
+	client.batch_execute(&begin_sql(bytes)).await?;
+	let params: Vec<Vec<&(dyn ToSql + Sync)>> = statements
+		.iter()
+		.map(|(_, row)| row.iter().map(|r| r as &(dyn ToSql + Sync)).collect())
+		.collect();
+	let mut calls: Vec<Call<'_, Result<u64, tokio_postgres::Error>>> =
+		Vec::with_capacity(statements.len());
+	for ((sql, _), params) in statements.iter().zip(&params) {
+		calls.push(Box::pin(client.execute(&prepared[sql], params)));
+	}
+	for answer in in_order(calls).await {
+		answer?;
+	}
+	commit(client, until).await
+}
+
+/// The target's clock when the batch was this connector's.
+struct Until(String);
+
+/// COMMIT, if the target's clock says that it is still time; both leave in one piece, so a process that stands still between
+/// them has sent neither or both.
+async fn commit(client: &Client, until: &Until) -> Result<(), tokio_postgres::Error> {
+	let look = format!(
+		"select (1 / (clock_timestamp() < {}::timestamptz + interval '{} s')::int)::text",
+		quote_literal(&until.0),
+		HOLDS.as_secs()
+	);
+	let (looked, done) =
+		futures_util::future::join(client.simple_query(&look), client.batch_execute("COMMIT"))
+			.await;
+	// A COMMIT after a refusal is answered well too, and has written nothing.
+	looked?;
+	done
+}
+
+/// The tests stop a connector just before it writes to the table that the file names.
+#[cfg(debug_assertions)]
+async fn held_for_a_test(made: &[Written<'_>]) {
+	let held = || {
+		std::env::var_os("PHEME_TEST_HOLD")
+			.and_then(|file| std::fs::read_to_string(file).ok())
+			.is_some_and(|table| !table.is_empty() && made.iter().any(|m| m.0.contains(&table)))
+	};
+	while held() {
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+	}
+}
+
+#[cfg(not(debug_assertions))]
+async fn held_for_a_test(_: &[Written<'_>]) {}
 
 /// The events cut into source transactions: consecutive runs of the same node and LSN.
 pub fn transactions(events: &[Event]) -> Vec<&[Event]> {
@@ -285,17 +551,17 @@ pub fn transactions(events: &[Event]) -> Vec<&[Event]> {
 
 /// The statements for one event, in order: one, and before it, when an update gave the row another
 /// key, those that take the row out from under its old one.
-pub fn statements(table: &str, e: &Event) -> Result<Vec<(String, Option<Value>)>, Refusal> {
+pub fn statements<'e>(table: &str, e: &'e Event) -> Result<Vec<Written<'e>>, Refusal> {
 	statements_of(table, e, false)
 }
 
 /// `referenced`: other tables' foreign keys point to this one, so a row given another key is moved to it. Deleted and
 /// written again, it would take the rows that point to it along.
-pub fn statements_of(
+pub fn statements_of<'e>(
 	table: &str,
-	e: &Event,
+	e: &'e Event,
 	referenced: bool,
-) -> Result<Vec<(String, Option<Value>)>, Refusal> {
+) -> Result<Vec<Written<'e>>, Refusal> {
 	let last = statement(table, e)?;
 	let Some(before) = e.before.as_ref().filter(|_| key_changed(e)) else {
 		return Ok(vec![last]);
@@ -322,21 +588,33 @@ pub fn statements_of(
 				each(&|k| format!("t.{k} = o.{k}"), " and "),
 				each(&|k| format!("x.{k} = n.{k}"), " and "),
 			),
-			Some(serde_json::json!({ "new": e.key, "old": old })),
+			Some(Taken(Cow::Owned(Map::from_iter([
+				("new".to_string(), Value::Object(e.key.clone())),
+				("old".to_string(), Value::Object(old.clone())),
+			])))),
 		));
 	}
-	let delete = Event {
-		op: Op::Delete,
-		key: old,
-		..e.clone()
-	};
-	out.push(statement(table, &delete)?);
+	out.push(delete(table, Cow::Owned(old)));
 	out.push(last);
 	Ok(out)
 }
 
+/// The row with this key goes.
+fn delete<'e>(table: &str, key: Cow<'e, Map<String, Value>>) -> Written<'e> {
+	let condition: Vec<String> = key
+		.keys()
+		.map(|k| quote_ident(k))
+		.map(|k| format!("t.{k} = r.{k}"))
+		.collect();
+	let sql = format!(
+		"delete from {table} as t using json_populate_record(null::{table}, $1::json) as r where {}",
+		condition.join(" and ")
+	);
+	(sql, Some(Taken(key)))
+}
+
 /// The statement for one event, and the row it takes as `$1` (json).
-pub fn statement(table: &str, e: &Event) -> Result<(String, Option<Value>), Refusal> {
+pub fn statement<'e>(table: &str, e: &'e Event) -> Result<Written<'e>, Refusal> {
 	if empties(e.op) {
 		return Ok((format!("truncate {table}"), None));
 	}
@@ -349,14 +627,16 @@ pub fn statement(table: &str, e: &Event) -> Result<(String, Option<Value>), Refu
 	let keys: Vec<String> = e.key.keys().map(|k| quote_ident(k)).collect();
 	match e.op {
 		Op::Insert | Op::Update | Op::Read => {
-			let mut row: Map<String, Value> = e.after.clone().ok_or_else(|| {
+			let mut row = e.after.as_ref().map(Cow::Borrowed).ok_or_else(|| {
 				Refusal::event(format!(
 					"event {} has no row (a keys-only connector cannot feed a cluster)",
 					e.id
 				))
 			})?;
 			for (k, v) in &e.key {
-				row.entry(k.clone()).or_insert_with(|| v.clone());
+				if !row.contains_key(k) {
+					row.to_mut().insert(k.clone(), v.clone());
+				}
 			}
 			let columns: Vec<String> = row.keys().map(|c| quote_ident(c)).collect();
 			let updates: Vec<String> = columns
@@ -375,16 +655,9 @@ pub fn statement(table: &str, e: &Event) -> Result<(String, Option<Value>), Refu
 				 on conflict ({}) {on_conflict}",
 				keys.join(", ")
 			);
-			Ok((sql, Some(Value::Object(row))))
+			Ok((sql, Some(Taken(row))))
 		}
-		Op::Delete => {
-			let condition: Vec<String> = keys.iter().map(|k| format!("t.{k} = r.{k}")).collect();
-			let sql = format!(
-				"delete from {table} as t using json_populate_record(null::{table}, $1::json) as r where {}",
-				condition.join(" and ")
-			);
-			Ok((sql, Some(Value::Object(e.key.clone()))))
-		}
+		Op::Delete => Ok(delete(table, Cow::Borrowed(&e.key))),
 		// Never passed over: what it asks of the target is not known.
 		_ => Err(Refusal::outage(format!(
 			"event {} is a {:?}, which this connector cannot apply",
@@ -418,6 +691,7 @@ mod tests {
 			unchanged: Vec::new(),
 			source: Source::Project,
 			marker: None,
+			more: false,
 		}
 	}
 
@@ -448,7 +722,10 @@ mod tests {
 		let made = statements(table, &e).unwrap_or_default();
 		assert_eq!(made.len(), 2);
 		assert!(made[0].0.starts_with("delete from \"public\".\"orders\""));
-		assert_eq!(made[0].1, Some(serde_json::json!({"id": 41})));
+		assert_eq!(
+			serde_json::to_value(&made[0].1).unwrap_or_default(),
+			serde_json::json!({"id": 41})
+		);
 		assert!(made[1].0.starts_with("insert into"));
 		// The same key: one statement, as before.
 		e.before = e.after.clone();
@@ -498,18 +775,20 @@ mod tests {
 	#[test]
 	fn upsert_and_delete_by_key() {
 		let table = r#""public"."orders""#;
-		let (sql, row) = statement(table, &event("0/1", 0, Op::Update)).unwrap_or_default();
+		let changed = event("0/1", 0, Op::Update);
+		let (sql, row) = statement(table, &changed).unwrap_or_default();
 		assert_eq!(
 			sql,
 			"insert into \"public\".\"orders\" (\"id\", \"total\") select \"id\", \"total\" from \
 			 json_populate_record(null::\"public\".\"orders\", $1::json) on conflict (\"id\") do update set \
 			 \"total\" = excluded.\"total\""
 		);
-		assert_eq!(row.map(|r| r["total"].clone()), Some(9.5.into()));
-		let (sql, row) = statement(table, &event("0/1", 1, Op::Delete)).unwrap_or_default();
+		assert_eq!(row.map(|r| r.0["total"].clone()), Some(9.5.into()));
+		let gone = event("0/1", 1, Op::Delete);
+		let (sql, row) = statement(table, &gone).unwrap_or_default();
 		assert!(sql.starts_with("delete from \"public\".\"orders\" as t using"));
 		assert!(sql.ends_with("where t.\"id\" = r.\"id\""));
-		assert_eq!(row.map(|r| r.as_object().map(|o| o.len())), Some(Some(1)));
+		assert_eq!(row.map(|r| r.0.len()), Some(1));
 		let (sql, _) = statement(table, &event("0/1", 2, Op::Truncate)).unwrap_or_default();
 		assert_eq!(sql, "truncate \"public\".\"orders\"");
 		assert_eq!(quote_ident(r#"we"ird"#), r#""we""ird""#);

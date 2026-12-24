@@ -71,6 +71,7 @@ fn change(table: &str, n: i64) -> SourceEvents {
 			unchanged: Vec::new(),
 			source: Source::Outside,
 			marker: None,
+			more: false,
 		})
 		.collect();
 	SourceEvents {

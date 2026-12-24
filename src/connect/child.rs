@@ -40,6 +40,7 @@ pub async fn run(expected_id: Option<&str>) -> Result<(), String> {
 	}
 	let core = CoreClient::new(token)?;
 	tracing::info!(connector = %spec.id, kind = %spec.kind, "running");
+	tell_ends(core.clone(), spec.id.clone());
 	let result = match (spec.role, spec.kind.as_str()) {
 		(Role::Source, "mysql") => match MySqlSource::new(&spec, Home::Core(core.clone())) {
 			Ok(source) => {
@@ -51,7 +52,9 @@ pub async fn run(expected_id: Option<&str>) -> Result<(), String> {
 		(Role::Destination, "webhook") => destination(&core, &spec, Webhook::new(&spec)).await,
 		(Role::Destination, "sqs") => destination(&core, &spec, Sqs::new(&spec)).await,
 		(Role::Destination, "rabbitmq") => destination(&core, &spec, RabbitMq::new(&spec)).await,
-		(Role::Destination, "cluster") => destination(&core, &spec, Cluster::new(&spec)).await,
+		(Role::Destination, "cluster") => {
+			destination(&core, &spec, Cluster::new(&spec, core.clone())).await
+		}
 		(role, kind) => Err(format!("no connector of kind {kind} as a {role:?}")),
 	};
 	// A setting that cannot work waits for a person: stopped, said once, and no restart loop.
@@ -61,6 +64,22 @@ pub async fn run(expected_id: Option<&str>) -> Result<(), String> {
 		std::future::pending::<()>().await;
 	}
 	Ok(())
+}
+
+/// The core counts them, however often it has ended itself.
+fn tell_ends(core: CoreClient, id: String) {
+	let ends: Vec<i64> = std::env::var("PHEME_ENDED")
+		.ok()
+		.and_then(|text| serde_json::from_str(&text).ok())
+		.unwrap_or_default();
+	if ends.is_empty() {
+		return;
+	}
+	tokio::spawn(async move {
+		while core.ended(&id, &ends).await.is_err() {
+			tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+		}
+	});
 }
 
 async fn destination<D: Destination>(

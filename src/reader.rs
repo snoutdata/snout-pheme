@@ -20,7 +20,8 @@ use tokio::sync::watch;
 use crate::cluster::{self, Shape};
 use crate::config::Database;
 use crate::event::{Event, MoveMarker, Op, Position, Source, lsn_text, rfc3339_micros};
-use crate::log::NodeLog;
+use crate::limit::{self, Size};
+use crate::log::{NodeLog, READ_BYTES};
 use crate::pgoutput::{self, Message, Relation};
 use crate::positions;
 use crate::replication::{self, Connection};
@@ -30,6 +31,8 @@ use crate::values::{self, Extra};
 pub const PUBLICATION: &str = "snout_pheme";
 /// A transaction's changes go to the log in pieces of this many.
 const PIECE: usize = 1000;
+/// Or of about this many bytes (`Event::weight`).
+const PIECE_BYTES: usize = 2 * 1024 * 1024;
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
@@ -129,6 +132,8 @@ pub struct NodeReader {
 	/// Asks the catalog loop to read the catalog soon: a data node that cannot be reached may have been
 	/// moved to its standby (`node.readdress`), and its new address is in the catalog.
 	pub catalog_now: Arc<tokio::sync::Notify>,
+	/// The most one row may be (`limit`).
+	pub row_most: usize,
 	/// Whether the node's catalog row says its replica took its place (`labels.failed_over_from`, Lepis
 	/// `node.failover`), read at each connection: a stop it causes says so.
 	pub failed_over: std::sync::atomic::AtomicBool,
@@ -456,6 +461,7 @@ impl NodeReader {
 		loop {
 			// The address this connection is made to: a readdress after it ends the pause below at once.
 			let at = member_at(&self.shape.borrow(), &self.node);
+			let began = std::time::Instant::now();
 			let result = tokio::select! {
 				r = self.read_once() => r,
 				_ = stop.wait_for(|s| *s) => return,
@@ -469,6 +475,10 @@ impl NodeReader {
 					return;
 				}
 				Err(Stop::Again(why)) => {
+					// It had worked for longer than the last pause: this is a new failure, not the same one going on.
+					if began.elapsed() > wait {
+						wait = RETRY_FIRST;
+					}
 					tracing::warn!(pipeline = %self.pipeline, node = %self.node, error = %why, "reading the node");
 					set_health(&self.health, "waiting", Some(why));
 					if !self.home {
@@ -700,6 +710,7 @@ impl NodeReader {
 				"START_REPLICATION SLOT {slot} LOGICAL 0/0 (proto_version '1', publication_names '{PUBLICATION}', messages 'true')"
 			))
 			.await?;
+		stream.at_most(self.row_most);
 		// A split project's node on a Lepis that does not write lepis.marker (with the writing transaction)
 		// and lepis.origin: its move markers cannot be checked, so they are ignored, and a finished move's
 		// origins cannot be told from a customer's.
@@ -737,6 +748,9 @@ impl NodeReader {
 							if reply {
 								stream.ack(ack_lsn(confirmed)).await?;
 							}
+						}
+						replication::Event::Large { row } => {
+							self.large(&db, &row, &mut txn, &relations).await?;
 						}
 						replication::Event::Data { data, end_lsn, .. } => {
 							self.data(&db, data, end_lsn, &mut txn, &mut relations, &mut origins, &mut pending).await?;
@@ -821,6 +835,9 @@ impl NodeReader {
 					seq: 0,
 					origin: false,
 					events: Vec::new(),
+					bytes: 0,
+					owned: 0,
+					logged: 0,
 				});
 			}
 			Message::Relation(mut r) => {
@@ -961,6 +978,7 @@ impl NodeReader {
 							unchanged: Vec::new(),
 							source: Source::Project,
 							marker: Some(marker),
+							more: false,
 						});
 					}
 				}
@@ -970,27 +988,15 @@ impl NodeReader {
 		Ok(())
 	}
 
-	#[allow(clippy::too_many_arguments)]
-	async fn row(
+	/// The relation of a change, by the name it goes out under, when it is one this stream takes; none when it is not.
+	async fn taken(
 		&self,
 		db: &tokio_postgres::Client,
-		txn: &mut Option<Txn>,
+		t: &Txn,
 		relations: &HashMap<u32, Relation>,
 		relation: u32,
-		op: Op,
-		old: Option<Vec<pgoutput::Value>>,
-		new: Option<Vec<pgoutput::Value>>,
-	) -> Result<(), Stop> {
-		let Some(t) = txn.as_mut() else {
-			return Ok(());
-		};
-		// Every row message of the transaction is numbered, kept or filtered, so a restart inside a
-		// partly shipped transaction numbers its changes the same, whatever the filters are then.
-		let position = Position::new(t.lsn, t.seq);
-		t.seq += 1;
-		let Some(r) = relations.get(&relation) else {
-			return Ok(());
-		};
+	) -> Option<Relation> {
+		let r = relations.get(&relation)?;
 		let shape = self.shape.borrow().clone();
 		// A user's own table that looked like a chunk: its answer holds for one catalog epoch only.
 		let own = self
@@ -1023,8 +1029,9 @@ impl NodeReader {
 			}
 			_ => r,
 		};
+		let r = r.clone();
 		if t.origin && shape.cluster {
-			return Ok(());
+			return None;
 		}
 		// A data node's chunk is its table's by definition; any other table there (a global table's copy, a
 		// table not distributed) is not the stream's, by today's catalog.
@@ -1034,7 +1041,7 @@ impl NodeReader {
 			.expect("the chunk ids")
 			.contains(&relation);
 		if !self.home && !chunk && !shape.is_sharded(&r.schema, &r.name) {
-			return Ok(());
+			return None;
 		}
 		if !self.tables.is_empty()
 			&& !self
@@ -1042,7 +1049,93 @@ impl NodeReader {
 				.iter()
 				.any(|x| *x == format!("{}.{}", r.schema, r.name))
 		{
+			return None;
+		}
+		Some(r)
+	}
+
+	/// A row of more than `row_most` bytes, which was not held: it stops the stream, unless this stream does not take it.
+	/// One of a table that was taken out may still come: the publication counts as it was when the row was written.
+	async fn large(
+		&self,
+		db: &tokio_postgres::Client,
+		row: &replication::Large,
+		txn: &mut Option<Txn>,
+		relations: &HashMap<u32, Relation>,
+	) -> Result<(), Stop> {
+		let Some(t) = txn.as_mut().filter(|_| row.kind != 0) else {
 			return Ok(());
+		};
+		t.seq += 1;
+		match self.taken(db, t, relations, row.relation).await {
+			Some(r) => {
+				// Of the row as it was and as it is, the larger.
+				let sizes = row.tuples.iter().map(|tuple| {
+					let mut size = Size::default();
+					for (c, length) in r.columns.iter().zip(tuple) {
+						size.add(c.type_oid, u64::from(length.unwrap_or(0)));
+					}
+					size
+				});
+				let size = Size {
+					held: row.bytes,
+					..sizes.max_by_key(|s| s.owners).unwrap_or_default()
+				};
+				Err(self.too_large(&r, size))
+			}
+			None => {
+				tracing::info!(pipeline = %self.pipeline, node = %self.node, bytes = row.bytes, "a large row of a table that is not streamed is read past");
+				Ok(())
+			}
+		}
+	}
+
+	fn too_large(&self, r: &Relation, size: Size) -> Stop {
+		let table = format!("{}.{}", r.schema, r.name);
+		Stop::Halt(limit::row_too_large(
+			&table,
+			size,
+			self.row_most as u64,
+			true,
+		))
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn row(
+		&self,
+		db: &tokio_postgres::Client,
+		txn: &mut Option<Txn>,
+		relations: &HashMap<u32, Relation>,
+		relation: u32,
+		op: Op,
+		old: Option<Vec<pgoutput::Value>>,
+		new: Option<Vec<pgoutput::Value>>,
+	) -> Result<(), Stop> {
+		let Some(t) = txn.as_mut() else {
+			return Ok(());
+		};
+		// Every row message of the transaction is numbered, kept or filtered, so a restart inside a
+		// partly shipped transaction numbers its changes the same, whatever the filters are then.
+		let position = Position::new(t.lsn, t.seq);
+		t.seq += 1;
+		let Some(r) = self.taken(db, t, relations, relation).await else {
+			return Ok(());
+		};
+		let r = &r;
+		// A document of many values takes many times its text once it is read.
+		let mut size = Size::default();
+		for (c, v) in [&old, &new]
+			.into_iter()
+			.flatten()
+			.flat_map(|row| r.columns.iter().zip(row))
+		{
+			if let pgoutput::Value::Text(text) = v {
+				size.add(c.type_oid, text.len() as u64);
+				size.add_values(c.type_oid, text);
+			}
+		}
+		if size.held > self.row_most as u64 {
+			return Err(self.too_large(r, size));
 		}
 		let (after, unchanged) = match &new {
 			Some(n) => {
@@ -1063,7 +1156,7 @@ impl NodeReader {
 			.or(before.as_ref())
 			.map(|row| event_key(r, row, primary.as_ref()))
 			.unwrap_or_default();
-		t.events.push(Event {
+		let event = Event {
 			id: Event::make_id(&self.node, position),
 			node: self.node.clone(),
 			lsn: lsn_text(t.lsn),
@@ -1079,19 +1172,45 @@ impl NodeReader {
 			unchanged,
 			source: Source::Project,
 			marker: None,
-		});
-		if t.events.len() >= PIECE {
-			let piece = Txn {
+			more: false,
+		};
+		t.bytes += event.weight();
+		t.events.push(event);
+		if t.events.len() >= PIECE || t.bytes >= PIECE_BYTES {
+			// One that a batch can still hold whole is marked as going on, and its last change is kept for the next piece:
+			// what is known when the transaction ends may be that nothing of the rest is to be logged.
+			t.logged += t.bytes;
+			let goes_on = t.logged <= READ_BYTES;
+			let mut piece = Txn {
 				events: std::mem::take(&mut t.events),
+				owned: t.owned,
 				..t.clone_header()
 			};
-			self.flush(db, piece).await?;
+			self.drop_disowned(db, &mut piece).await?;
+			t.bytes = 0;
+			t.owned = 0;
+			if goes_on && let Some(last) = piece.events.pop() {
+				t.bytes = last.weight();
+				t.logged -= t.bytes;
+				t.events.push(last);
+				t.owned = 1;
+				if let Some(before) = piece.events.last_mut() {
+					before.more = true;
+				}
+			}
+			self.log_piece(piece).await?;
 		}
 		Ok(())
 	}
 
 	/// A transaction's changes (or a piece of them) to the log, the disowned deletes taken out.
 	async fn flush(&self, db: &tokio_postgres::Client, mut t: Txn) -> Result<(), Stop> {
+		self.drop_disowned(db, &mut t).await?;
+		self.log_piece(t).await
+	}
+
+	/// The deletes of rows this node does not own go, but for the first `owned` changes, which were looked at.
+	async fn drop_disowned(&self, db: &tokio_postgres::Client, t: &mut Txn) -> Result<(), Stop> {
 		if t.events.is_empty() {
 			return Ok(());
 		}
@@ -1099,7 +1218,7 @@ impl NodeReader {
 		if shape.cluster {
 			let mut drop_ids = std::collections::HashSet::new();
 			let mut by_table: HashMap<(String, String), Vec<(usize, Value)>> = HashMap::new();
-			for (i, e) in t.events.iter().enumerate() {
+			for (i, e) in t.events.iter().enumerate().skip(t.owned) {
 				if e.op == Op::Delete {
 					let old = e.before.clone().unwrap_or_else(|| e.key.clone());
 					by_table
@@ -1117,14 +1236,20 @@ impl NodeReader {
 				}
 			}
 			if !drop_ids.is_empty() {
-				t.events = t
-					.events
+				t.events = std::mem::take(&mut t.events)
 					.into_iter()
 					.enumerate()
 					.filter(|(i, _)| !drop_ids.contains(i))
 					.map(|(_, e)| e)
 					.collect();
 			}
+		}
+		Ok(())
+	}
+
+	async fn log_piece(&self, t: Txn) -> Result<(), Stop> {
+		if t.events.is_empty() {
+			return Ok(());
 		}
 		// A full local log stops this connection before the slot is confirmed past these changes:
 		// the node keeps them, and they are read again once the log has room.
@@ -1248,6 +1373,11 @@ struct Txn {
 	seq: u32,
 	origin: bool,
 	events: Vec<Event>,
+	bytes: usize,
+	/// How many of `events`, from the first, are known to be this node's.
+	owned: usize,
+	/// The bytes of it in the log already.
+	logged: usize,
 }
 
 impl Txn {
@@ -1259,6 +1389,9 @@ impl Txn {
 			seq: self.seq,
 			origin: self.origin,
 			events: Vec::new(),
+			bytes: 0,
+			owned: 0,
+			logged: 0,
 		}
 	}
 }

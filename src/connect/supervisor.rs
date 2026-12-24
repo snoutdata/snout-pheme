@@ -25,6 +25,7 @@ use crate::api::connector_token;
 use crate::api_types::ConnectorSpec;
 use crate::connect::child::Handed;
 use crate::connect::deliver::Backoff;
+use crate::restarts;
 
 /// The program the container starts: every child's line to a `--feed` process, then `exec` as
 /// `--supervise` without `PHEME_CONNECTORS` and `PHEME_API_TOKEN`. Returns only when it cannot.
@@ -148,13 +149,17 @@ async fn keep_running(
 	mut stop: watch::Receiver<bool>,
 ) {
 	let mut failures = 0;
+	// When its processes ended, for the core to tell (`restarts.rs`).
+	let mut ends: Vec<i64> = Vec::new();
 	loop {
 		let started = Instant::now();
-		match start(&exe, &id, &kind, &line).await {
+		ends.retain(|t| restarts::seconds() - t < restarts::WITHIN);
+		match start(&exe, &id, &kind, &line, &ends).await {
 			Ok(mut child) => {
 				tokio::select! {
 					status = child.wait() => {
 						tracing::warn!(connector = %id, status = ?status, "the child exited");
+						ends.push(restarts::seconds());
 					}
 					_ = stop.changed() => {
 						let _ = child.start_kill();
@@ -184,15 +189,27 @@ async fn start(
 	id: &str,
 	kind: &str,
 	line: &str,
+	ends: &[i64],
 ) -> Result<tokio::process::Child, String> {
 	let mut command = Command::new(exe);
+	let ends = serde_json::to_string(ends).map_err(|e| e.to_string())?;
 	command
+		.env("PHEME_ENDED", ends)
 		.arg("--child")
 		.arg(id)
 		.stdin(Stdio::piped())
 		.stdout(Stdio::inherit())
 		.stderr(Stdio::inherit())
 		.kill_on_drop(true);
+	// There may be twenty of them in the container, each with one thing to do at a time. A source reads and works at once.
+	if kind != "mysql" {
+		command
+			.env("TOKIO_WORKER_THREADS", "1")
+			.env("MALLOC_ARENA_MAX", "1")
+			.env("MALLOC_TRIM_THRESHOLD_", "131072")
+			.env("MALLOC_MMAP_THRESHOLD_", "65536")
+			.env("MALLOC_TOP_PAD_", "65536");
+	}
 	// Only SQS assumes a role with the pod's base credentials; no other child is told where they are.
 	if kind != "sqs" {
 		command.env_remove("PHEME_AWS_CREDENTIALS_FILE");

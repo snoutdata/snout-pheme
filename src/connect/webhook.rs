@@ -87,9 +87,41 @@ impl Webhook {
 		})
 	}
 
-	/// One call with one lane's events.
+	/// One lane's events, in order: in one call, but for those that go one by one. The first refusal, of the call it was; the
+	/// ones that arrived before it, in calls of their own, are told with it.
+	async fn lane<'e>(
+		&self,
+		batch_id: &str,
+		lane: &[&'e Event],
+	) -> (Vec<&'e Event>, Result<(), Refusal>) {
+		if !lane.iter().any(|e| self.progress.goes_alone(&e.id)) {
+			let sent = self.send(batch_id, lane).await;
+			return match sent {
+				Ok(()) => (lane.to_vec(), Ok(())),
+				Err(refusal) => (Vec::new(), Err(refusal)),
+			};
+		}
+		let mut arrived = Vec::new();
+		for e in lane {
+			if self.progress.has(&e.id) {
+				continue;
+			}
+			if let Err(refusal) = self.send(batch_id, &[*e]).await {
+				return (arrived, Err(refusal));
+			}
+			arrived.push(*e);
+		}
+		(arrived, Ok(()))
+	}
+
+	/// One call with these events.
 	async fn send(&self, batch_id: &str, events: &[&Event]) -> Result<(), Refusal> {
-		let body = serde_json::to_vec(&serde_json::json!({ "events": events }))
+		#[derive(serde::Serialize)]
+		struct Body<'a> {
+			events: &'a [&'a Event],
+		}
+		// Written straight from the changes: they are not held once more on the way.
+		let body = crate::event::json_bytes(&Body { events })
 			.map_err(|e| Refusal::event(e.to_string()))?;
 		let t = crate::event::now_micros() / 1_000_000;
 		let mut request = self
@@ -122,6 +154,7 @@ impl Webhook {
 		Err(Refusal {
 			text: format!("POST {} answered {status}", self.shown),
 			cause: cause(status.as_u16()),
+			events: events.iter().map(|e| e.id.clone()).collect(),
 		})
 	}
 }
@@ -136,18 +169,19 @@ impl Destination for Webhook {
 				.filter(|lane| lane.iter().any(|e| !self.progress.has(&e.id)))
 				.collect();
 			let results =
-				futures_util::future::join_all(calls.iter().map(|lane| self.send(batch_id, lane)))
+				futures_util::future::join_all(calls.iter().map(|lane| self.lane(batch_id, lane)))
 					.await;
 			let mut first_refusal = None;
-			for (lane, result) in calls.iter().zip(results) {
-				match result {
-					Ok(()) => {
-						for e in lane {
-							self.progress.mark(&e.id);
-						}
-					}
-					Err(refusal) => {
-						first_refusal.get_or_insert(refusal);
+			for (arrived, result) in results {
+				for e in arrived {
+					self.progress.mark(&e.id);
+				}
+				if let Err(refusal) = result {
+					// The one about its events is the one that says what to do.
+					if first_refusal.as_ref().is_none_or(|r: &Refusal| {
+						r.cause == Cause::Outage && refusal.cause == Cause::Event
+					}) {
+						first_refusal = Some(refusal);
 					}
 				}
 			}
@@ -157,6 +191,10 @@ impl Destination for Webhook {
 			}
 		}
 		Ok(())
+	}
+
+	fn one_by_one(&mut self, events: &[String]) -> bool {
+		self.progress.one_by_one(events)
 	}
 }
 
@@ -217,6 +255,7 @@ mod tests {
 			unchanged: Vec::new(),
 			source: Source::Project,
 			marker: None,
+			more: false,
 		}
 	}
 

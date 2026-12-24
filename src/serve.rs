@@ -28,9 +28,12 @@ use crate::copy::NodeCopy;
 use crate::event::{
 	Event, Op, Position, lsn_text, now_micros, parse_rfc3339_micros, rfc3339_micros,
 };
-use crate::log::{LogError, NodeLog};
+use crate::lease::Lease;
+use crate::limit;
+use crate::log::{LogError, NodeLog, READ_BYTES, Store};
 use crate::positions::{self, CopyTable};
 use crate::reader::SharedHealth;
+use crate::turns::{From, Given, Kept, SMALL, Turns};
 
 /// A pipeline's logs, one per node (or one for an outside source), as the readers add them.
 pub struct Pipeline {
@@ -110,7 +113,7 @@ enum Next {
 }
 
 struct Outstanding {
-	batch: Batch,
+	batch: Given,
 	next: Next,
 }
 
@@ -152,12 +155,28 @@ pub struct Connector {
 	pub cfg: ConnectorConfig,
 	pub pipeline: Arc<Pipeline>,
 	db: Arc<Mutex<tokio_postgres::Client>>,
+	store: Arc<Store>,
+	turns: Arc<Turns>,
+	lease: Arc<Lease>,
 	state: Mutex<State>,
 	/// Per node, the commit time of the next change this connector has not confirmed, as its last batch read
 	/// it: the status's delay without a read of the log (never object storage).
 	next_unread: std::sync::Mutex<HashMap<String, i64>>,
+	/// What is stored and not delivered, as `look_stored` last found it: the status's word on what retention
+	/// deletes next, without a read of object storage.
+	stored: std::sync::Mutex<Stored>,
 	/// The status last told, for while a delivery holds the state.
 	last_status: std::sync::Mutex<Option<ConnectorStatus>>,
+}
+
+/// The stored changes a connector has not delivered.
+#[derive(Default)]
+struct Stored {
+	/// None: not known. `Some(None)`: there are none. Else when the oldest was stored.
+	oldest: Option<Option<i64>>,
+	/// Per node, the segment found last: from which place, its last position, when it was stored. It is the
+	/// answer for every place in between, so a connector that does not move costs no listing.
+	segments: HashMap<String, (Position, Position, Option<i64>)>,
 }
 
 /// How long the status waits for a connector's state before it tells the last one it gave.
@@ -243,12 +262,19 @@ impl Connector {
 		cfg: ConnectorConfig,
 		pipeline: Arc<Pipeline>,
 		db: Arc<Mutex<tokio_postgres::Client>>,
+		store: Arc<Store>,
+		turns: Arc<Turns>,
+		lease: Arc<Lease>,
 	) -> Connector {
 		Connector {
 			cfg,
 			pipeline,
 			db,
+			store,
+			turns,
+			lease,
 			next_unread: Default::default(),
+			stored: Default::default(),
 			last_status: Default::default(),
 			state: Mutex::new(State {
 				positions: BTreeMap::new(),
@@ -389,6 +415,7 @@ impl Connector {
 			unchanged: Vec::new(),
 			source: crate::event::Source::Copy,
 			marker: None,
+			more: false,
 		}
 	}
 
@@ -442,7 +469,41 @@ impl Connector {
 	}
 
 	/// The next batch, or none after `wait`.
-	pub async fn batch(&self, max: usize, wait: Duration) -> Result<Option<Batch>, String> {
+	pub async fn batch(&self, max: usize, wait: Duration) -> Result<Option<Given>, String> {
+		let deadline = tokio::time::Instant::now() + wait;
+		if self.cfg.kind == "cluster" {
+			let left = self.lease.left();
+			if left > Duration::ZERO {
+				tokio::time::sleep(left.min(wait)).await;
+				if self.lease.left() > Duration::ZERO {
+					return Ok(None);
+				}
+			}
+		}
+		let Some(batch) = self.made(max, wait).await? else {
+			return Ok(None);
+		};
+		// A large one waits here for its turn, the state free meanwhile. None by then: it is asked for again.
+		if let Given::Disk(kept) = &batch
+			&& !self.turns.take(&self.cfg.id, kept.bytes, deadline).await
+		{
+			return Ok(None);
+		}
+		Ok(Some(batch))
+	}
+
+	/// Whether a batch is still the one this connector is to deliver, asked before it is written (`lease.rs`).
+	pub async fn still(&self, batch_id: &str) -> Result<bool, String> {
+		self.lease.still().await?;
+		let st = self.state.lock().await;
+		Ok(st
+			.outstanding
+			.as_ref()
+			.is_some_and(|o| o.batch.id() == batch_id))
+	}
+
+	/// The batch outstanding, or a new one.
+	async fn made(&self, max: usize, wait: Duration) -> Result<Option<Given>, String> {
 		let max = max.clamp(1, 10_000);
 		let deadline = Instant::now() + wait;
 		loop {
@@ -452,6 +513,8 @@ impl Connector {
 				if let Some(o) = &st.outstanding {
 					return Ok(Some(o.batch.clone()));
 				}
+				let from = self.source_of(&st).await;
+				let making = self.turns.making(from).await;
 				let built = match st.phase {
 					Phase::Copying if st.copy_retry_at.is_some_and(|at| Instant::now() < at) => {
 						None
@@ -471,8 +534,11 @@ impl Connector {
 							if let Some(c) = st.copying.take() {
 								c.finish().await;
 							}
-							st.copy_error =
-								Some(format!("the first copy failed and starts again: {e}"));
+							st.copy_error = Some(if limit::is_too_large(&e) {
+								e
+							} else {
+								format!("the first copy failed and starts again: {e}")
+							});
 							st.copy_retry_at = Some(Instant::now() + COPY_RETRY);
 							None
 						}
@@ -487,6 +553,16 @@ impl Connector {
 						kind,
 						events,
 					};
+					let bytes = batch.events.iter().map(Event::weight).sum::<usize>();
+					let batch = if bytes > SMALL {
+						// Written from the changes as they are: they are not held once more as text.
+						let kept = tokio::task::block_in_place(|| Kept::write(&self.store, &batch));
+						let kept = kept.map_err(|e| format!("keeping a batch on the disk: {e}"))?;
+						Given::Disk(Arc::new(kept))
+					} else {
+						Given::Memory(Arc::new(batch))
+					};
+					drop(making);
 					st.outstanding = Some(Outstanding {
 						batch: batch.clone(),
 						next,
@@ -499,6 +575,19 @@ impl Connector {
 			}
 			tokio::time::sleep(Duration::from_millis(100).min(deadline - Instant::now())).await;
 		}
+	}
+
+	async fn source_of(&self, st: &State) -> From {
+		if matches!(st.phase, Phase::Copying) {
+			return From::Copy;
+		}
+		for (node, log) in self.pipeline.logs().await {
+			let at = st.positions.get(&node).copied().unwrap_or(Position::ZERO);
+			if log.is_far(at).await {
+				return From::Far;
+			}
+		}
+		From::Near
 	}
 
 	/// A page of the first copy, starting a node's snapshot when its turn comes.
@@ -763,19 +852,32 @@ impl Connector {
 		st: &mut State,
 		max: usize,
 	) -> Result<Option<(Vec<Event>, BatchKind, Next)>, String> {
+		// Another Postgres is given each source transaction whole, up to `READ_BYTES`, whatever `max` says.
+		let whole = self.cfg.kind == "cluster";
 		let logs = self.pipeline.logs().await;
 		let mut next = st.positions.clone();
 		let mut heads: BTreeMap<String, VecDeque<Event>> = BTreeMap::new();
+		// The nodes whose log has more than was read: once theirs are used up, which node is next is not known.
+		let mut more: HashSet<&String> = HashSet::new();
 		for (node, log) in &logs {
 			let at = *next.entry(node.clone()).or_insert(Position::ZERO);
-			match log.read_after(at, max).await {
-				Ok(events) => {
+			let read = if whole {
+				log.read_transactions(at, max).await
+			} else {
+				log.read_after(at, max).await.map(|events| (events, None))
+			};
+			match read {
+				Ok((events, waits)) => {
 					let mut next_unread = self.next_unread.lock().expect("the next unread");
-					match events.first() {
-						Some(e) => next_unread.insert(node.clone(), commit_micros(e)),
+					match events.first().map(commit_micros).or(waits) {
+						Some(at) => next_unread.insert(node.clone(), at),
 						None => next_unread.remove(node),
 					};
 					drop(next_unread);
+					let last = events.last().and_then(Event::position);
+					if last.is_some_and(|l| l < log.last_appended()) {
+						more.insert(node);
+					}
 					heads.insert(node.clone(), events.into());
 				}
 				Err(LogError::Gap(floor)) => {
@@ -793,19 +895,40 @@ impl Connector {
 			}
 		}
 		let mut out = Vec::new();
+		let mut room = READ_BYTES;
 		let mut blocked: HashSet<String> = HashSet::new();
-		while out.len() < max {
-			let pick = heads
-				.iter()
-				.filter(|(n, q)| !q.is_empty() && !blocked.contains(*n))
-				.min_by_key(|(_, q)| q.front().map(commit_micros).unwrap_or(i64::MAX))
-				.map(|(n, _)| n.clone());
-			let Some(node) = pick else {
-				break;
+		// The node whose transaction is being taken, while there is more of it.
+		let mut inside: Option<String> = None;
+		loop {
+			let node = if let Some(node) = inside.take().filter(|n| !blocked.contains(n)) {
+				node
+			} else {
+				if out.len() >= max || room == 0 || more.iter().any(|n| heads[*n].is_empty()) {
+					break;
+				}
+				let pick = heads
+					.iter()
+					.filter(|(n, q)| !q.is_empty() && !blocked.contains(*n))
+					.min_by_key(|(_, q)| q.front().map(commit_micros).unwrap_or(i64::MAX));
+				let Some((node, queue)) = pick else {
+					break;
+				};
+				// One that does not fit any more begins the next batch.
+				if whole && !out.is_empty() && first_weight(queue) > room {
+					break;
+				}
+				node.clone()
 			};
 			let Some(event) = heads.get_mut(&node).and_then(VecDeque::pop_front) else {
 				continue;
 			};
+			if whole
+				&& heads[&node]
+					.front()
+					.is_some_and(|following| following.with(&event))
+			{
+				inside = Some(node.clone());
+			}
 			let Some(position) = event.position() else {
 				continue;
 			};
@@ -860,11 +983,15 @@ impl Connector {
 			if !in_copy(&st.copied_at, &node, &event, position)
 				&& wanted(&self.cfg, &self.pipeline, &event)
 			{
-				out.push(if self.cfg.keys_only {
+				let mut event = if self.cfg.keys_only {
 					event.keys_only()
 				} else {
 					event
-				});
+				};
+				// The log's own.
+				event.more = false;
+				room = room.saturating_sub(event.weight());
+				out.push(event);
 			}
 		}
 		if blocked.is_empty() {
@@ -893,9 +1020,10 @@ impl Connector {
 	/// Delivered: the places move past the batch (saved first).
 	pub async fn ack(&self, batch_id: &str) -> Result<bool, String> {
 		let mut st = self.state.lock().await;
-		let Some(o) = st.outstanding.take_if(|o| o.batch.batch_id == batch_id) else {
+		let Some(o) = st.outstanding.take_if(|o| o.batch.id() == batch_id) else {
 			return Ok(false);
 		};
+		self.turns.give_back(&self.cfg.id);
 		match o.next {
 			Next::CopyStart(name) => {
 				st.started.insert(name);
@@ -943,19 +1071,27 @@ impl Connector {
 		}
 		let events: Vec<Event> = {
 			let st = self.state.lock().await;
-			let Some(o) = st
-				.outstanding
-				.as_ref()
-				.filter(|o| o.batch.batch_id == batch_id)
-			else {
+			let Some(o) = st.outstanding.as_ref().filter(|o| o.batch.id() == batch_id) else {
 				return Ok(false);
 			};
-			o.batch
-				.events
-				.iter()
-				.filter(|e| ids.contains(&e.id))
-				.cloned()
-				.collect()
+			let named = |events: &[Event]| -> Vec<Event> {
+				let some = events.iter().filter(|e| ids.contains(&e.id));
+				some.cloned().collect()
+			};
+			match &o.batch {
+				Given::Memory(batch) => named(&batch.events),
+				Given::Disk(kept) => {
+					let _one = self.turns.making(From::Near).await;
+					let text = tokio::fs::read(&kept.path)
+						.await
+						.map_err(|e| format!("reading the batch back: {e}"))?;
+					let batch: Batch = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+					drop(text);
+					let mut events = batch.events;
+					events.retain(|e| ids.contains(&e.id));
+					events
+				}
+			}
 		};
 		{
 			let mut db = self.db.lock().await;
@@ -968,6 +1104,10 @@ impl Connector {
 
 	pub async fn child_status(&self, status: ChildStatus) -> Result<(), String> {
 		let mut st = self.state.lock().await;
+		// It has let its batch go, and asks for it again.
+		if status.state != ChildState::Live {
+			self.turns.give_back(&self.cfg.id);
+		}
 		if st.child.state != status.state {
 			st.child_since = Instant::now();
 		}
@@ -985,6 +1125,92 @@ impl Connector {
 				.map_err(|e| e.to_string())?;
 		}
 		Ok(())
+	}
+
+	/// Find how old the oldest stored change is that this connector has not delivered, for the status. Its own clock
+	/// (`run.rs`), since it lists object storage. What cannot be found leaves the last answer.
+	pub async fn look_stored(&self) {
+		match self.oldest_stored().await {
+			Ok(oldest) => self.stored.lock().expect("the stored").oldest = oldest,
+			Err(e) => {
+				tracing::warn!(connector = %self.cfg.id, error = %e, "how old its oldest undelivered change is")
+			}
+		}
+	}
+
+	async fn oldest_stored(&self) -> Result<Option<Option<i64>>, String> {
+		if !self.pipeline.is_opened() {
+			return Ok(None);
+		}
+		let loaded = {
+			let st = self.state.lock().await;
+			match (&st.phase, st.loaded) {
+				(Phase::Live, true) => Some(st.positions.clone()),
+				// A first copy's changes are kept; one in a gap says so.
+				(_, true) => return Ok(None),
+				(_, false) => None,
+			}
+		};
+		let positions = match loaded {
+			Some(p) => p,
+			// A paused one asks for nothing, so its places are not read (`load`) after the core starts.
+			None => {
+				let db = self.db.lock().await;
+				let saved: BTreeMap<String, Position> =
+					positions::connector_positions(&db, &self.cfg.id)
+						.await
+						.map_err(|e| e.to_string())?
+						.into_iter()
+						.collect();
+				let copies = positions::copy_tables(&db, &self.cfg.id)
+					.await
+					.map_err(|e| e.to_string())?;
+				if saved.get(EPOCH_KEY).map_or(0, |p| p.seq) != self.cfg.copy_epoch
+					|| !saved.keys().any(|k| !k.starts_with('~'))
+					|| copies.iter().any(|t| t.state != "done")
+				{
+					return Ok(None);
+				}
+				saved
+			}
+		};
+		let mut oldest: Option<i64> = None;
+		for (node, log) in self.pipeline.logs().await {
+			let at = positions.get(&node).copied().unwrap_or(Position::ZERO);
+			let known = self
+				.stored
+				.lock()
+				.expect("the stored")
+				.segments
+				.get(&node)
+				.copied()
+				.filter(|(from, last, _)| *from <= at && at < *last);
+			let gone = at < log.floor().await;
+			let next = match known {
+				Some((_, last, stored)) if !gone => Ok(Some((last, stored))),
+				_ => log.next_stored(at).await,
+			};
+			let stored = match next {
+				Ok(None) => continue,
+				Ok(Some((last, stored))) => {
+					let mut found = self.stored.lock().expect("the stored");
+					found.segments.insert(node.clone(), (at, last, stored));
+					// Without a time retention keeps it.
+					match stored {
+						Some(t) => t,
+						None => continue,
+					}
+				}
+				Err(LogError::Gap(_)) => 0,
+				Err(e) => return Err(e.to_string()),
+			};
+			oldest = Some(oldest.map_or(stored, |o| o.min(stored)));
+		}
+		// A node not open yet may hold older ones: nothing found is not nothing there.
+		if oldest.is_none() && !self.pipeline.unopened.read().await.is_empty() {
+			return Ok(None);
+		}
+		Ok(Some(oldest))
 	}
 
 	/// Never reads object storage and never waits out a delivery: a state held longer than STATUS_WAIT
@@ -1049,6 +1275,7 @@ impl Connector {
 			let db = self.db.lock().await;
 			positions::copied_rows(&db, &self.cfg.id).await.unwrap_or(0)
 		};
+		let oldest_stored = self.stored.lock().expect("the stored").oldest;
 		let status = ConnectorStatus {
 			id: self.cfg.id.clone(),
 			state,
@@ -1057,10 +1284,21 @@ impl Connector {
 			set_aside,
 			attempts,
 			copied_rows,
+			oldest_stored_ms: oldest_stored
+				.map(|t| t.map_or(0, |t| ((now_micros() - t) / 1000).max(1) as u64)),
 		};
 		*self.last_status.lock().expect("the last status") = Some(status.clone());
 		status
 	}
+}
+
+/// What the transaction at the head of a node's changes weighs.
+fn first_weight(queue: &VecDeque<Event>) -> usize {
+	let Some(first) = queue.front() else {
+		return 0;
+	};
+	let rest = queue.iter().skip(1).take_while(|e| e.with(first));
+	first.weight() + rest.map(Event::weight).sum::<usize>()
 }
 
 /// Whether a connector takes a first copy: made with one, or asked for one by Copy again (`copy_epoch` above
@@ -1188,6 +1426,10 @@ fn shown_state(
 		ChildState::Stopped => ("stopped".to_string(), child.detail.clone()),
 	};
 	match phase {
+		// Looked at again all the same: the row may be made smaller.
+		Phase::Copying if copy_error.as_deref().is_some_and(limit::is_too_large) => {
+			("stopped".to_string(), copy_error)
+		}
 		Phase::Copying if copy_error.is_some() => ("retrying".to_string(), copy_error),
 		Phase::Copying if child.state != ChildState::Live => childs(),
 		Phase::Copying => match copy_wait {

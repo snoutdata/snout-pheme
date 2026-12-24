@@ -222,20 +222,16 @@ mod tests {
 		);
 	}
 
-	/// `pgoutput.rs` and `replication.rs` are realtime's, byte for byte, while both live in this workspace.
+	/// `pgoutput.rs` is realtime's, byte for byte, while both live in this workspace. `replication.rs` was, until it had to
+	/// read past a row too large to hold (`Skip`), which realtime does not do.
 	#[test]
-	fn the_copies_are_realtimes() {
-		let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-		for (ours, theirs) in [
-			(include_str!("pgoutput.rs"), "realtime/src/pgoutput.rs"),
-			(
-				include_str!("replication.rs"),
-				"realtime/src/replication.rs",
-			),
-		] {
-			if let Ok(text) = std::fs::read_to_string(format!("{root}/{theirs}")) {
-				assert!(text == ours, "pheme's copy of {theirs} differs from it");
-			}
+	fn the_copy_is_realtimes() {
+		let theirs = concat!(env!("CARGO_MANIFEST_DIR"), "/../realtime/src/pgoutput.rs");
+		if let Ok(text) = std::fs::read_to_string(theirs) {
+			assert!(
+				text == include_str!("pgoutput.rs"),
+				"pheme's copy of {theirs} differs from it"
+			);
 		}
 	}
 }

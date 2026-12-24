@@ -21,7 +21,7 @@ use serde::Deserialize;
 
 use crate::api_types::ConnectorSpec;
 use crate::connect::address;
-use crate::connect::deliver::{Destination, Progress, Refusal};
+use crate::connect::deliver::{Cause, Destination, Progress, Refusal};
 use crate::connect::order::{fitting_id, op_name, waves};
 use crate::connect::parse;
 use crate::event::Event;
@@ -143,16 +143,24 @@ impl Destination for RabbitMq {
 				.into_iter()
 				.filter(|e| !self.progress.has(&e.id))
 				.collect();
-			if pending.is_empty() {
-				continue;
-			}
-			if let Err(refusal) = self.publish(&pending).await {
-				// What is still unconfirmed on this channel is never waited for: it goes again.
-				self.open = None;
-				return Err(refusal);
+			for some in self.progress.together(pending) {
+				if let Err(refusal) = self.publish(&some).await {
+					// What is still unconfirmed on this channel is never waited for: it goes again.
+					self.open = None;
+					return Err(refusal);
+				}
 			}
 		}
 		Ok(())
+	}
+
+	fn given_up(&mut self) {
+		self.open = None;
+	}
+
+	// A message too large closes the channel for those beside it, in the same words.
+	fn one_by_one(&mut self, events: &[String]) -> bool {
+		self.progress.one_by_one(events)
 	}
 }
 
@@ -166,11 +174,12 @@ impl RabbitMq {
 			let body = serde_json::to_vec(e).map_err(|err| Refusal::event(err.to_string()))?;
 			let key = routing_key(&self.routing_key, e);
 			if key.len() > MAX_SHORT {
-				refused = Some(Refusal::event(format!(
+				let refusal = Refusal::event(format!(
 					"event {}: the routing key is {} bytes, more than AMQP's {MAX_SHORT}",
 					e.id,
 					key.len()
-				)));
+				));
+				refused = Some(refusal.of(vec![e.id.clone()]));
 				break;
 			}
 			let properties = BasicProperties::default()
@@ -187,7 +196,7 @@ impl RabbitMq {
 			{
 				Ok(confirm) => confirms.push((e, key, confirm)),
 				Err(err) => {
-					refused = Some(self.failed("publishing to", &err));
+					refused = Some(self.failed("publishing to", &err).of(vec![e.id.clone()]));
 					break;
 				}
 			}
@@ -212,7 +221,13 @@ impl RabbitMq {
 				}
 				Err(err) => self.failed("waiting for the confirm of", &err),
 			};
-			refused.get_or_insert(refusal);
+			let refusal = refusal.of(vec![e.id.clone()]);
+			match refused.as_mut() {
+				// Each one that is about its event is told, with the words of the first.
+				Some(first) if first.cause == refusal.cause => first.events.extend(refusal.events),
+				Some(first) if first.cause == Cause::Event => {}
+				_ => refused = Some(refusal),
+			}
 		}
 		refused.map_or(Ok(()), Err)
 	}
@@ -267,6 +282,7 @@ mod tests {
 			unchanged: Vec::new(),
 			source: Source::Project,
 			marker: None,
+			more: false,
 		};
 		assert_eq!(routing_key("{schema}.{table}", &e), "public.orders");
 		assert_eq!(routing_key("cdc.{table}.{op}", &e), "cdc.orders.delete");

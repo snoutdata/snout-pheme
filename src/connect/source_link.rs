@@ -58,7 +58,8 @@ impl SourceLink {
 
 	/// Changes in order; answered once they are on the core's local log.
 	pub async fn push(&mut self, events: &SourceEvents) -> Result<(), LinkError> {
-		let body = serde_json::to_vec(events).map_err(|e| LinkError::Refused(0, e.to_string()))?;
+		let body =
+			crate::event::json_bytes(events).map_err(|e| LinkError::Refused(0, e.to_string()))?;
 		self.call("POST", "events", &body).await.map(|_| ())
 	}
 

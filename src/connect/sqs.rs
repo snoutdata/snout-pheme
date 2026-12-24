@@ -268,11 +268,17 @@ impl Destination for Sqs {
 				.into_iter()
 				.filter(|e| !self.progress.has(&e.id))
 				.collect();
-			for call in calls(entries(&pending, self.fifo)?) {
-				self.send(&call).await?;
+			for some in self.progress.together(pending) {
+				for call in calls(entries(&some, self.fifo)?) {
+					self.send(&call).await?;
+				}
 			}
 		}
 		Ok(())
+	}
+
+	fn one_by_one(&mut self, events: &[String]) -> bool {
+		self.progress.one_by_one(events)
 	}
 }
 
@@ -298,6 +304,7 @@ impl Sqs {
 			.map_err(|e| Refusal {
 				text: format!("SendMessageBatch to {queue}: {}", e.text),
 				cause: cause(&e.code),
+				events: call.iter().map(|e| e.event_id.clone()).collect(),
 			})?;
 		let result: BatchResult = serde_json::from_str(&text)
 			.map_err(|e| Refusal::outage(format!("SendMessageBatch's answer: {e}")))?;
@@ -317,9 +324,14 @@ impl Sqs {
 					failed.map_or("no word of it in the answer", |f| f.message.as_str())
 				),
 				cause: cause(code),
+				events: vec![entry.event_id.clone()],
 			};
-			// The one about its event is the one that says what to do.
-			if refused
+			// The one about its event is the one that says what to do; every such one is told.
+			if this.cause == Cause::Event
+				&& let Some(first) = refused.as_mut().filter(|r| r.cause == Cause::Event)
+			{
+				first.events.extend(this.events);
+			} else if refused
 				.as_ref()
 				.is_none_or(|r| r.cause == Cause::Outage && this.cause == Cause::Event)
 			{
@@ -392,7 +404,8 @@ pub fn entries(events: &[&Event], fifo: bool) -> Result<Vec<Entry>, Refusal> {
 				e.id,
 				body.len(),
 				MAX_BYTES
-			)));
+			))
+			.of(vec![e.id.clone()]));
 		}
 		out.push(Entry {
 			id: String::new(),
@@ -581,6 +594,7 @@ mod tests {
 			unchanged: Vec::new(),
 			source: Source::Project,
 			marker: None,
+			more: false,
 		}
 	}
 

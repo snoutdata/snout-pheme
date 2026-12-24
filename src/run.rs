@@ -14,13 +14,17 @@ use crate::api_types::SourceConfig;
 use crate::cluster::{self, Shape};
 use crate::config::{CoreConfig, Database};
 use crate::event::Position;
+use crate::lease::Lease;
+use crate::limit;
 use crate::log::{NodeLog, SEAL_EVERY, Store};
 use crate::positions;
 use crate::reader::{self, Health, NodeReader};
+use crate::restarts::{self, Restarts};
 use crate::s3::S3;
 use crate::serve::{Connector, Pipeline};
 use crate::source::{self, SourceFeed, SourceSlot};
 use crate::status::Board;
+use crate::turns::Turns;
 
 /// The home node's name in every log, whether or not the project is split.
 pub const HOME: &str = "home";
@@ -42,6 +46,9 @@ fn next_retry(unopened: bool, retry: Duration) -> Duration {
 const RETAIN_EVERY: Duration = Duration::from_secs(3600);
 /// How often retention looks for a log that is due: one just opened is taken within this.
 const RETAIN_LOOK: Duration = Duration::from_secs(5);
+/// How often each destination's oldest stored change is looked for (`Connector::look_stored`): the status is read
+/// once a minute.
+const STORED_LOOK: Duration = Duration::from_secs(30);
 /// Well inside `cluster::HOLD_FOR_SECS`.
 const HOLD_EVERY: Duration = Duration::from_secs(30);
 
@@ -173,17 +180,41 @@ impl Ctx {
 		let client = reader::connect(&database, "snout-pheme")
 			.await
 			.map_err(|e| reader::pg_error(&e))?;
-		let confirmed = reader::slot_confirmed(&client, &slot)
+		let held = reader::slot_confirmed(&client, &slot)
 			.await
-			.map_err(|e| reader::pg_error(&e))?
-			.unwrap_or(0);
+			.map_err(|e| reader::pg_error(&e))?;
 		drop(client);
-		let floor = {
+		let connectors: Vec<String> = self
+			.cfg
+			.config
+			.pipelines
+			.iter()
+			.find(|p| p.id == pipeline.id)
+			.map(|p| p.connectors.iter().map(|c| c.id.clone()).collect())
+			.unwrap_or_default();
+		let (floor, seen) = {
 			let db = self.db.lock().await;
-			positions::floor(&db, &pipeline.id, node)
+			let floor = positions::floor(&db, &pipeline.id, node)
 				.await
-				.map_err(|e| reader::pg_error(&e))?
+				.map_err(|e| reader::pg_error(&e))?;
+			let seen = positions::node_seen(&db, &pipeline.id, node, &connectors)
+				.await
+				.map_err(|e| reader::pg_error(&e));
+			(floor, seen)
 		};
+		// No slot and no record: a stream that starts here. Turning streams off drops both and leaves the stored log,
+		// which would stop the new stream as a lost slot. No connector has a place in it. A node with any record keeps
+		// its log and its stop.
+		if starts_here(held, seen)? {
+			let gone = NodeLog::forget(&self.store, &pipeline.id, node)
+				.await
+				.map_err(|e| e.to_string())?;
+			if gone > 0 {
+				tracing::info!(pipeline = %pipeline.id, node, segments = gone,
+					"a new stream: what an earlier one stored of this node is deleted");
+			}
+		}
+		let confirmed = held.unwrap_or(0);
 		let log = NodeLog::open_node(
 			self.store.clone(),
 			&pipeline.id,
@@ -209,14 +240,6 @@ impl Ctx {
 			.write()
 			.await
 			.insert(node.to_string(), health.clone());
-		let connectors = self
-			.cfg
-			.config
-			.pipelines
-			.iter()
-			.find(|p| p.id == pipeline.id)
-			.map(|p| p.connectors.iter().map(|c| c.id.clone()).collect())
-			.unwrap_or_default();
 		let r = NodeReader {
 			pipeline: pipeline.id.clone(),
 			node: node.to_string(),
@@ -229,6 +252,7 @@ impl Ctx {
 			home_db: self.db.clone(),
 			connectors,
 			catalog_now: self.catalog_now.clone(),
+			row_most: limit::core_row_most(),
 			failed_over: std::sync::atomic::AtomicBool::new(false),
 			chunks: Default::default(),
 			primary_keys: Default::default(),
@@ -237,6 +261,13 @@ impl Ctx {
 		tokio::spawn(r.run(self.stop.clone()));
 		Ok(())
 	}
+}
+
+/// Whether a node's stream starts here, so that what an earlier one stored of it may be deleted: it has no slot, and its
+/// records were read and hold nothing of it. Records that could not be read say nothing, and nothing is deleted.
+fn starts_here(slot: Option<u64>, seen: Result<(bool, bool), String>) -> Result<bool, String> {
+	let (read, ours) = seen?;
+	Ok(slot.is_none() && !read && !ours)
 }
 
 /// The home database, waited for: the login and its line in pg_hba.conf may come a moment after the core
@@ -346,6 +377,7 @@ pub async fn run(cfg: CoreConfig) -> Result<(), String> {
 		.await
 		.map_err(|e| format!("making snout_pheme's tables: {}", reader::pg_error(&e)))?;
 	let shape_now = cluster::read(&home).await.unwrap_or_default();
+	let lease = Arc::new(Lease::start(&home, &cfg.database, &cfg.data_dir).await?);
 	let db = Arc::new(Mutex::new(home));
 	let s3 = S3::new(
 		cfg.s3_bucket.clone(),
@@ -359,6 +391,12 @@ pub async fn run(cfg: CoreConfig) -> Result<(), String> {
 		cfg.data_dir.clone(),
 		cfg.local_bytes,
 	);
+	// The batches of a core that was killed are made again.
+	let given = store.given_dir();
+	let _ = std::fs::remove_dir_all(&given);
+	std::fs::create_dir_all(&given).map_err(|e| format!("{}: {e}", given.display()))?;
+	let turns = Turns::new();
+	let restarts = Arc::new(Restarts::open(&cfg.data_dir, restarts::seconds()));
 	let (shape_tx, shape_rx) = watch::channel(shape_now);
 	let (stop_tx, stop_rx) = watch::channel(false);
 	let ctx = Arc::new(Ctx {
@@ -424,7 +462,14 @@ pub async fn run(cfg: CoreConfig) -> Result<(), String> {
 		for c in &p.connectors {
 			connectors.insert(
 				c.id.clone(),
-				Arc::new(Connector::new(c.clone(), pipeline.clone(), db.clone())),
+				Arc::new(Connector::new(
+					c.clone(),
+					pipeline.clone(),
+					db.clone(),
+					store.clone(),
+					turns.clone(),
+					lease.clone(),
+				)),
 			);
 		}
 		pipelines.push(pipeline);
@@ -444,6 +489,20 @@ pub async fn run(cfg: CoreConfig) -> Result<(), String> {
 						}
 					}
 				}
+			}
+		});
+	}
+
+	// How long until retention deletes what a destination has not delivered, one that is paused too. Each on its
+	// own: one whose state a delivery holds keeps no other waiting.
+	for c in connectors.values() {
+		let c = c.clone();
+		tokio::spawn(async move {
+			let mut every = tokio::time::interval(STORED_LOOK);
+			every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+			loop {
+				every.tick().await;
+				c.look_stored().await;
 			}
 		});
 	}
@@ -603,6 +662,7 @@ pub async fn run(cfg: CoreConfig) -> Result<(), String> {
 		connectors,
 		sources,
 		status: board,
+		restarts: restarts.clone(),
 	});
 	let address = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.api_port));
 	let listener = tokio::net::TcpListener::bind(address)
@@ -616,6 +676,7 @@ pub async fn run(cfg: CoreConfig) -> Result<(), String> {
 			_ = tokio::signal::ctrl_c() => {}
 			_ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending::<()>().await } } => {}
 		}
+		restarts.stopping();
 	};
 	axum::serve(listener, api::router(api))
 		.with_graceful_shutdown(shutdown)
@@ -648,6 +709,18 @@ mod tests {
 	}
 
 	use super::*;
+
+	#[test]
+	fn only_a_node_without_a_slot_and_with_no_record_starts_here() {
+		use super::starts_here;
+		assert_eq!(starts_here(None, Ok((false, false))), Ok(true));
+		assert_eq!(starts_here(None, Ok((true, true))), Ok(false));
+		// Its slot was being made when the core ended.
+		assert_eq!(starts_here(None, Ok((false, true))), Ok(false));
+		assert_eq!(starts_here(Some(0), Ok((false, false))), Ok(false));
+		let unread = "the database did not answer".to_string();
+		assert_eq!(starts_here(None, Err(unread.clone())), Err(unread));
+	}
 
 	#[test]
 	fn a_reopened_log_holds_everything_before_the_slot_end_only() {

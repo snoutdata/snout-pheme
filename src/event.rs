@@ -134,9 +134,27 @@ pub struct Event {
 	pub source: Source,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub marker: Option<MoveMarker>,
+	/// Only in the log: more of its transaction follows, in a later append. A change without it at the log's end is
+	/// its transaction's last. No destination is given it.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub more: bool,
 }
 
 impl Event {
+	/// Whether both are of one source transaction. Copied rows never are: many share one place.
+	pub fn with(&self, other: &Event) -> bool {
+		self.lsn == other.lsn
+			&& self.node == other.node
+			&& self.op != Op::Read
+			&& other.op != Op::Read
+	}
+
+	/// About how many bytes it takes in memory: what limits how much is held at once.
+	pub fn weight(&self) -> usize {
+		let of = |m: &Option<Map<String, Value>>| m.as_ref().map_or(0, map_weight);
+		300 + map_weight(&self.key) + of(&self.before) + of(&self.after)
+	}
+
 	/// The event id for a node and a position.
 	pub fn make_id(node: &str, position: Position) -> String {
 		format!("{node}/{:016X}/{}", position.lsn, position.seq)
@@ -245,6 +263,43 @@ pub fn now_micros() -> i64 {
 		.unwrap_or(0)
 }
 
+/// How long it is as JSON, without writing it anywhere: a row of megabytes is not held once more to be measured.
+pub fn json_len<T: Serialize>(what: &T) -> serde_json::Result<usize> {
+	struct Count(usize);
+	impl std::io::Write for Count {
+		fn write(&mut self, some: &[u8]) -> std::io::Result<usize> {
+			self.0 += some.len();
+			Ok(some.len())
+		}
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+	let mut count = Count(0);
+	serde_json::to_writer(&mut count, what)?;
+	Ok(count.0)
+}
+
+/// It as JSON, in a buffer of its size: one that grows is up to twice that, and both the old and the new while it does.
+pub fn json_bytes<T: Serialize>(what: &T) -> serde_json::Result<Vec<u8>> {
+	let mut body = Vec::with_capacity(json_len(what)?);
+	serde_json::to_writer(&mut body, what)?;
+	Ok(body)
+}
+
+fn map_weight(m: &Map<String, Value>) -> usize {
+	m.iter().map(|(k, v)| 64 + k.len() + value_weight(v)).sum()
+}
+
+fn value_weight(v: &Value) -> usize {
+	match v {
+		Value::String(s) => s.len(),
+		Value::Array(a) => a.iter().map(|v| 32 + value_weight(v)).sum(),
+		Value::Object(m) => map_weight(m),
+		_ => 16,
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	// The first change after a snapshot may commit exactly at the snapshot's LSN, so a
@@ -261,6 +316,17 @@ mod tests {
 	}
 
 	use super::*;
+
+	#[test]
+	fn a_body_is_as_long_as_measured() {
+		let what = serde_json::json!({ "a": "\u{1}\"é\n", "b": [1, null, 2.5], "c": { "d": "x".repeat(5000) } });
+		let body = json_bytes(&what).unwrap();
+		assert_eq!(body, serde_json::to_vec(&what).unwrap());
+		assert_eq!(
+			(json_len(&what).unwrap(), body.capacity()),
+			(body.len(), body.len())
+		);
+	}
 
 	#[test]
 	fn positions_sort_as_their_keys() {

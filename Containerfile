@@ -21,6 +21,9 @@ COPY --from=build /libs/ /
 COPY --from=build /snout-pheme /snout-pheme
 # The local log's volume is mounted here; an image directory owned by the user makes a new volume its own.
 COPY --from=build --chown=1000:1000 /empty /var/lib/pheme
+# Freed memory goes back to the system: glibc otherwise keeps it, in an arena for every thread, and the core holds several
+# times what it uses. The connectors pass these on to their processes.
+ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=1048576 MALLOC_TRIM_THRESHOLD_=1048576 MYSQL_ASYNC_BUFFER_SIZE_CAP=65536
 # 1000, as the other servers run: a Cloud pod's user namespace maps container uids 0-1023 only.
 USER 1000:1000
 WORKDIR /

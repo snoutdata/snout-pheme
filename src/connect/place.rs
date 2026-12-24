@@ -8,10 +8,15 @@
 //! - **The first statement of every transaction** moves the place `where epoch` is this door's, and
 //!   its row stays locked until the commit. So when a commit's answer is lost, the next opening
 //!   waits for that transaction to end, one way or the other, and then reads the place it left.
+//! - **A transaction too large to hold** (`begin_large`) is written as it is read, into one open transaction
+//!   here, and moves the place last: its commit too is refused when another has raised the epoch. The place's
+//!   row is free meanwhile, so a second connection renews the hold and says how far it is.
 //! - **After any error the door is broken**: the source opens another and reads on from the place it gives.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -22,7 +27,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Statement};
 
 use crate::api_types::{SourceEvents, SourcePosition};
-use crate::connect::cluster::{dial, said, statements_of, target_lacks, target_table};
+use crate::connect::cluster::{Taken, dial, said, statements_of, target_lacks, target_table};
 use crate::connect::foreign::{self, Foreign, ForeignKey, Rule, same_keys};
 use crate::connect::quote_ident;
 use crate::event::{Event, Op};
@@ -50,10 +55,15 @@ const KEYS_SQL: &str = "select c.conname::text, \
 	from pg_catalog.pg_constraint c join pg_catalog.pg_class ct on ct.oid = c.conrelid join pg_catalog.pg_namespace cn on cn.oid = ct.relnamespace \
 	join pg_catalog.pg_class pt on pt.oid = c.confrelid join pg_catalog.pg_namespace pn on pn.oid = pt.relnamespace \
 	where c.contype = 'f' and c.conparentid = 0 and coalesce((to_jsonb(c) ->> 'conenforced')::boolean, true) and $1 in (cn.nspname, pn.nspname)";
-/// Statements sent before the first answer is waited for.
-const PIPELINE: usize = 1000;
+/// Statements sent before the first answer is waited for: this many changes, or this many bytes of them.
+const PIPELINE: usize = 5000;
+const PIPELINE_BYTES: usize = 4 * 1024 * 1024;
+/// How often the hold is renewed while a large transaction is written.
+const RENEW_EVERY: Duration = Duration::from_secs(5);
+/// A large transaction begun this often from one place, and never ended, is told to the owner.
+const BEGUN_OFTEN: i32 = 3;
 /// Statements kept ready on a connection: a few a table.
-const PREPARED_MOST: usize = 2000;
+pub const PREPARED_MOST: usize = 2000;
 const OPEN_WITHIN: Duration = Duration::from_secs(90);
 const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
@@ -120,7 +130,9 @@ impl Target {
 		let host = match config.get_hosts() {
 			[tokio_postgres::config::Host::Tcp(host)] => host.clone(),
 			_ => {
-				return Err("destination.target_url_public: one host by name or address".to_string());
+				return Err(
+					"destination.target_url_public: one host by name or address".to_string()
+				);
 			}
 		};
 		if !config.get_hostaddrs().is_empty() {
@@ -175,6 +187,15 @@ impl Target {
 		tokio::time::timeout(ANSWER_WITHIN, said)
 			.await
 			.map_err(|_| PlaceError::Lost("the target did not answer in 30 seconds".to_string()))?
+	}
+
+	/// A second connection, for what is said while the door's own is inside a transaction.
+	async fn beside(&self) -> Result<Client, PlaceError> {
+		let opened = dial(&self.config, &self.host, self.port);
+		tokio::time::timeout(ANSWER_WITHIN, opened)
+			.await
+			.map_err(|_| PlaceError::Lost("the target did not answer in 30 seconds".to_string()))?
+			.map_err(PlaceError::Lost)
 	}
 
 	async fn take(&self) -> Result<Door, PlaceError> {
@@ -237,6 +258,8 @@ impl Target {
 		};
 		Ok(Door {
 			client,
+			target: self.clone(),
+			large: None,
 			schema_map: self.schema_map.clone(),
 			source: self.source.clone(),
 			epoch: row.get(0),
@@ -264,6 +287,8 @@ fn ssl_mode() -> SslMode {
 /// The place, held: one connection, until its first error.
 pub struct Door {
 	client: Client,
+	target: Target,
+	large: Option<Large>,
 	schema_map: BTreeMap<String, String>,
 	source: String,
 	epoch: i64,
@@ -271,6 +296,91 @@ pub struct Door {
 	broken: bool,
 	prepared: HashMap<String, Statement>,
 	ties: Ties,
+}
+
+/// A transaction of the source's being written in parts, uncommitted until its last one.
+struct Large {
+	changes: Arc<AtomicU64>,
+	/// Another program has the place: this transaction could not be committed.
+	taken: Arc<AtomicBool>,
+	renews: tokio::task::JoinHandle<()>,
+	/// A change that has the target change more rows by its foreign keys was among them.
+	passed_on: bool,
+}
+
+impl Drop for Large {
+	fn drop(&mut self) {
+		self.renews.abort();
+	}
+}
+
+/// What the owner reads while one is written.
+fn large_said(changes: u64, begun: i32) -> String {
+	let far = format!(
+		"writing one large transaction, {changes} changes so far. The project shows all of them at once, when the last one is written"
+	);
+	if begun < BEGUN_OFTEN {
+		return far;
+	}
+	format!(
+		"{far}. This is try {begun}: each one before it was cut off and had to start over. It needs this program and its connections to the \
+		 source and to the project to last until the end. See in this program's log what ended the last try"
+	)
+}
+
+/// A lease that is not renewed, for the test of a second program that takes over: a debug build's alone.
+#[cfg(debug_assertions)]
+fn not_renewed() -> bool {
+	std::env::var_os("PHEME_TEST_NO_RENEWAL").is_some()
+}
+
+#[cfg(not(debug_assertions))]
+fn not_renewed() -> bool {
+	false
+}
+
+/// The hold renewed, and the owner told how far it is, until the large transaction ends. A renewal that fails is
+/// tried again on another connection: whoever takes the place after a minute of that is noticed at the end.
+async fn renew(
+	target: Target,
+	beside: Client,
+	epoch: i64,
+	(own, begun): (i32, i32),
+	changes: Arc<AtomicU64>,
+	taken: Arc<AtomicBool>,
+) {
+	let mut beside = Some(beside);
+	loop {
+		tokio::time::sleep(RENEW_EVERY).await;
+		if not_renewed() {
+			continue;
+		}
+		let client = match beside.take() {
+			Some(client) => client,
+			None => match target.beside().await {
+				Ok(client) => client,
+				Err(_) => continue,
+			},
+		};
+		let said = large_said(changes.load(Ordering::Relaxed), begun);
+		let waits: String = ". It waits now for another connection to the project that holds some of the same rows, and goes on when that one ends".to_string();
+		let who: [&(dyn ToSql + Sync); 6] =
+			[&target.source, &epoch, &LEASE_SECS, &said, &own, &waits];
+		let asked = client.execute(
+			"update pheme.place set held_until = clock_timestamp() + make_interval(secs => $3), state = 'live', updated_at = now(), \
+			 detail = $4 || case when exists (select from pg_catalog.pg_locks where pid = $5 and not granted) then $6 else '' end \
+			 where source = $1 and epoch = $2",
+			&who,
+		);
+		match tokio::time::timeout(ANSWER_WITHIN, asked).await {
+			Ok(Ok(0)) => {
+				taken.store(true, Ordering::Relaxed);
+				return;
+			}
+			Ok(Ok(_)) => beside = Some(client),
+			Ok(Err(_)) | Err(_) => {}
+		}
+	}
 }
 
 /// What the target's foreign keys ask of this door.
@@ -501,6 +611,17 @@ impl Door {
 
 	/// The place the target has. Also how the holder says it is still there.
 	pub async fn position(&mut self) -> Result<SourcePosition, PlaceError> {
+		if self.large.is_some() {
+			// The hold is renewed beside it; this keeps the open transaction from being taken for a forgotten one.
+			let asked = self.client.simple_query("select 1");
+			tokio::time::timeout(ANSWER_WITHIN, asked)
+				.await
+				.map_err(|_| {
+					PlaceError::Lost("the target did not answer in 30 seconds".to_string())
+				})?
+				.map_err(|e| lost(&e))?;
+			return Ok(self.at.clone());
+		}
 		self.usable()?;
 		let who: [&(dyn ToSql + Sync); 3] = [&self.source, &self.epoch, &LEASE_SECS];
 		let asked = self.client.query_opt(
@@ -524,6 +645,111 @@ impl Door {
 	/// These changes and the place after them, in one transaction.
 	pub async fn apply(&mut self, body: &SourceEvents) -> Result<(), PlaceError> {
 		self.usable()?;
+		self.forward(body)?;
+		self.client
+			.batch_execute(BEGIN_SQL)
+			.await
+			.map_err(|e| lost(&e))?;
+		self.write(&body.events, Some(body)).await?;
+		if body.events.iter().any(|e| self.ties.passes_on(e)) {
+			self.keys_as_they_were().await?;
+		}
+		self.commit(body).await
+	}
+
+	/// The start of a source's transaction that is too large to hold: its changes follow with `more`, and `end` commits them
+	/// with the place. The answer is how often one was begun from this place.
+	pub async fn begin_large(&mut self) -> Result<i32, PlaceError> {
+		self.usable()?;
+		self.client
+			.batch_execute(BEGIN_SQL)
+			.await
+			.map_err(|e| lost(&e))?;
+		let own: i32 = self
+			.client
+			.query_one("select pg_backend_pid()", &[])
+			.await
+			.map_err(|e| lost(&e))?
+			.get(0);
+		let beside = self.target.beside().await?;
+		// Counted in the place itself: a program that was killed has forgotten it. The next place has no count.
+		let who: [&(dyn ToSql + Sync); 3] = [&self.source, &self.epoch, &LEASE_SECS];
+		let counted = beside.query_opt(
+			"update pheme.place set position = jsonb_set(position, '{begun}', to_jsonb(coalesce((position ->> 'begun')::int, 0) + 1)), \
+			 held_until = clock_timestamp() + make_interval(secs => $3) where source = $1 and epoch = $2 returning (position ->> 'begun')::int",
+			&who,
+		);
+		let begun: i32 = tokio::time::timeout(ANSWER_WITHIN, counted)
+			.await
+			.map_err(|_| PlaceError::Lost("the target did not answer in 30 seconds".to_string()))?
+			.map_err(|e| lost(&e))?
+			.ok_or_else(|| displaced(&self.source))?
+			.get::<_, Option<i32>>(0)
+			.unwrap_or(1);
+		let changes = Arc::new(AtomicU64::new(0));
+		let taken = Arc::new(AtomicBool::new(false));
+		let renews = tokio::spawn(renew(
+			self.target.clone(),
+			beside,
+			self.epoch,
+			(own, begun),
+			changes.clone(),
+			taken.clone(),
+		));
+		self.large = Some(Large {
+			changes,
+			taken,
+			renews,
+			passed_on: false,
+		});
+		Ok(begun)
+	}
+
+	pub fn in_large(&self) -> bool {
+		self.large.is_some()
+	}
+
+	/// More changes of the large transaction, in its order.
+	pub async fn more(&mut self, events: &[Event]) -> Result<(), PlaceError> {
+		let passed_on = events.iter().any(|e| self.ties.passes_on(e));
+		let Some(large) = &mut self.large else {
+			return Err(PlaceError::Lost("no large transaction is open".to_string()));
+		};
+		if large.taken.load(Ordering::Relaxed) {
+			return Err(displaced(&self.source));
+		}
+		large.passed_on |= passed_on;
+		self.write(events, None).await?;
+		if let Some(large) = &self.large {
+			large
+				.changes
+				.fetch_add(events.len() as u64, Ordering::Relaxed);
+		}
+		Ok(())
+	}
+
+	/// The large transaction's end: the place moves with it, if it is still this door's.
+	pub async fn end(&mut self, body: &SourceEvents) -> Result<(), PlaceError> {
+		self.more(&body.events).await?;
+		self.forward(body)?;
+		let Some(mut large) = self.large.take() else {
+			return Err(PlaceError::Lost("no large transaction is open".to_string()));
+		};
+		if large.passed_on {
+			self.keys_as_they_were().await?;
+		}
+		// It ends first: its renewal and the move are of the same row.
+		large.renews.abort();
+		let _ = (&mut large.renews).await;
+		dies_at("large");
+		self.write(&[], Some(body)).await?;
+		self.commit(body).await?;
+		dies_at("large done");
+		Ok(())
+	}
+
+	/// The place only goes forward.
+	fn forward(&self, body: &SourceEvents) -> Result<(), PlaceError> {
 		if self.at.lsn.as_ref().is_some_and(|at| body.lsn < *at) {
 			// Read again, the place says the same: another try would end here too.
 			return Err(PlaceError::Stopped(format!(
@@ -533,88 +759,106 @@ impl Door {
 				self.at.lsn.as_deref().unwrap_or("")
 			)));
 		}
-		let mut made: Vec<(&Event, String, Option<Value>)> = Vec::new();
-		for e in &body.events {
-			let referenced = self.ties.referenced.contains(&e.table);
-			let of_it = statements_of(&target_table(&self.schema_map, e), e, referenced)
-				.map_err(|r| PlaceError::Lost(r.text))?;
-			made.extend(of_it.into_iter().map(|(sql, row)| (e, sql, row)));
-		}
-		// Each statement prepared once a connection: after that a transaction is three trips to the target,
-		// however many rows it has (this program may be far from it).
-		for sql in std::iter::once(MOVE_SQL).chain(made.iter().map(|(_, sql, _)| sql.as_str())) {
-			if !self.prepared.contains_key(sql) {
-				if self.prepared.len() >= PREPARED_MOST {
-					self.prepared.clear();
-				}
-				let ready = self.client.prepare(sql).await.map_err(|e| lost(&e))?;
-				self.prepared.insert(sql.to_string(), ready);
+		Ok(())
+	}
+
+	/// Changes into the open transaction, and with `place` the move to it before them: its row is locked, and found to
+	/// be ours, before any other row is written. Only a part of them is ever made into statements at once.
+	async fn write(
+		&mut self,
+		events: &[Event],
+		mut place: Option<&SourceEvents>,
+	) -> Result<(), PlaceError> {
+		let mut rest = events;
+		while !rest.is_empty() || place.is_some() {
+			let mut bytes = 0;
+			let fit = rest
+				.iter()
+				.take(PIPELINE)
+				.take_while(|e| {
+					let first = bytes == 0;
+					bytes += e.weight();
+					first || bytes <= PIPELINE_BYTES
+				})
+				.count();
+			let (part, after) = rest.split_at(fit);
+			rest = after;
+			let mut made: Vec<(&Event, String, Option<Taken<'_>>)> = Vec::with_capacity(part.len());
+			for e in part {
+				let referenced = self.ties.referenced.contains(&e.table);
+				let of_it = statements_of(&target_table(&self.schema_map, e), e, referenced)
+					.map_err(|r| PlaceError::Lost(r.text))?;
+				made.extend(of_it.into_iter().map(|(sql, row)| (e, sql, row)));
 			}
-		}
-		self.client
-			.batch_execute(BEGIN_SQL)
-			.await
-			.map_err(|e| lost(&e))?;
-		let place: [&(dyn ToSql + Sync); 5] = [
-			&self.source,
-			&self.epoch,
-			&body.position,
-			&body.lsn,
-			&LEASE_SECS,
-		];
-		for (n, part) in made.chunks(PIPELINE).enumerate() {
-			let params: Vec<Vec<&(dyn ToSql + Sync)>> = part
+			// Each statement prepared once a connection: after that a transaction is three trips to the target, and one
+			// more for every further part (this program may be far from it).
+			if self.prepared.len() >= PREPARED_MOST {
+				self.prepared.clear();
+			}
+			for sql in std::iter::once(MOVE_SQL).chain(made.iter().map(|(_, sql, _)| sql.as_str()))
+			{
+				if !self.prepared.contains_key(sql) {
+					let ready = self.client.prepare(sql).await.map_err(|e| lost(&e))?;
+					self.prepared.insert(sql.to_string(), ready);
+				}
+			}
+			let moves = place.take();
+			let to: Option<[&(dyn ToSql + Sync); 5]> = moves.map(|body| {
+				[
+					&self.source as &(dyn ToSql + Sync),
+					&self.epoch,
+					&body.position,
+					&body.lsn,
+					&LEASE_SECS,
+				]
+			});
+			let params: Vec<Vec<&(dyn ToSql + Sync)>> = made
 				.iter()
 				.map(|(_, _, row)| row.iter().map(|r| r as &(dyn ToSql + Sync)).collect())
 				.collect();
 			let mut calls: Vec<Call<'_, Result<u64, tokio_postgres::Error>>> =
-				Vec::with_capacity(part.len() + 1);
-			// The place first: its row is locked, and found to be ours, before any other row is written.
-			if n == 0 {
-				calls.push(Box::pin(
-					self.client.execute(&self.prepared[MOVE_SQL], &place),
-				));
+				Vec::with_capacity(made.len() + 1);
+			if let Some(to) = &to {
+				calls.push(Box::pin(self.client.execute(&self.prepared[MOVE_SQL], to)));
 			}
-			for ((_, sql, _), params) in part.iter().zip(&params) {
+			for ((_, sql, _), params) in made.iter().zip(&params) {
 				calls.push(Box::pin(self.client.execute(&self.prepared[sql], params)));
 			}
 			let answers = in_order(calls).await;
 			for (i, answer) in answers.into_iter().enumerate() {
-				let of = if n == 0 { i.checked_sub(1) } else { Some(i) };
+				let of = if to.is_some() {
+					i.checked_sub(1)
+				} else {
+					Some(i)
+				};
 				match (of, answer) {
 					(None, Ok(1)) | (Some(_), Ok(_)) => {}
 					(None, Ok(_)) => return Err(displaced(&self.source)),
 					(None, Err(e)) => return Err(lost(&e)),
-					(Some(i), Err(e)) => return Err(self.refused(part[i].0, &e)),
+					(Some(i), Err(e)) => return Err(self.refused(made[i].0, &e)),
 				}
 			}
 		}
-		if made.is_empty() {
-			let moved = self
-				.client
-				.execute(&self.prepared[MOVE_SQL], &place)
-				.await
-				.map_err(|e| lost(&e))?;
-			if moved != 1 {
-				return Err(displaced(&self.source));
-			}
+		Ok(())
+	}
+
+	/// Asked after the rows were changed: from then on their tables' keys cannot be altered before the commit.
+	async fn keys_as_they_were(&self) -> Result<(), PlaceError> {
+		let mut now = self.keys(&self.ties.schema).await?;
+		now.retain(|k| {
+			k.acts() && self.ties.tables.contains(&k.child) && self.ties.tables.contains(&k.parent)
+		});
+		if same_keys(&now, &self.ties.keys) {
+			return Ok(());
 		}
-		// Asked after the rows were changed: from then on their tables' keys cannot be altered before the commit.
-		if body.events.iter().any(|e| self.ties.passes_on(e)) {
-			let mut now = self.keys(&self.ties.schema).await?;
-			now.retain(|k| {
-				k.acts()
-					&& self.ties.tables.contains(&k.child)
-					&& self.ties.tables.contains(&k.parent)
-			});
-			if !same_keys(&now, &self.ties.keys) {
-				return Err(PlaceError::Stopped(
-					"the foreign keys between the project's tables are not the ones this copy began with, so they would not make the changes MySQL makes. Nothing more was written. Make them as they were, and start this program again"
-						.to_string(),
-				));
-			}
-		}
-		// `COMMIT` of a transaction that failed is answered `ROLLBACK`, and as a success: every answer was read above.
+		Err(PlaceError::Stopped(
+			"the foreign keys between the project's tables are not the ones this copy began with, so they would not make the changes MySQL makes. Nothing more was written. Make them as they were, and start this program again"
+				.to_string(),
+		))
+	}
+
+	/// `COMMIT` of a transaction that failed is answered `ROLLBACK`, and as a success: every answer was read before.
+	async fn commit(&mut self, body: &SourceEvents) -> Result<(), PlaceError> {
 		self.client
 			.batch_execute("COMMIT")
 			.await
@@ -678,28 +922,30 @@ pub fn dies_at(point: &str) {
 #[cfg(not(debug_assertions))]
 pub fn dies_at(_point: &str) {}
 
-type Call<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type Call<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Calls sent one behind the other without waiting, answered in the same order. Each is sent when it is first
-/// polled, so all are polled once, first to last, before any is waited for.
-async fn in_order<'a, T>(mut calls: Vec<Call<'a, T>>) -> Vec<T> {
-	let mut answers: Vec<Option<T>> = calls.iter().map(|_| None).collect();
+/// polled, so all are polled once, first to last, before any is waited for; then each in its turn.
+pub async fn in_order<'a, T>(mut calls: Vec<Call<'a, T>>) -> Vec<T> {
+	let mut early: Vec<Option<T>> = Vec::with_capacity(calls.len());
 	std::future::poll_fn(|cx| {
-		for (call, answer) in calls.iter_mut().zip(answers.iter_mut()) {
-			if answer.is_none()
-				&& let Poll::Ready(said) = call.as_mut().poll(cx)
-			{
-				*answer = Some(said);
-			}
+		for call in &mut calls {
+			early.push(match call.as_mut().poll(cx) {
+				Poll::Ready(said) => Some(said),
+				Poll::Pending => None,
+			});
 		}
-		if answers.iter().all(Option::is_some) {
-			Poll::Ready(())
-		} else {
-			Poll::Pending
-		}
+		Poll::Ready(())
 	})
 	.await;
-	answers.into_iter().flatten().collect()
+	let mut answers = Vec::with_capacity(calls.len());
+	for (call, early) in calls.into_iter().zip(early) {
+		answers.push(match early {
+			Some(said) => said,
+			None => call.await,
+		});
+	}
+	answers
 }
 
 fn displaced(source: &str) -> PlaceError {

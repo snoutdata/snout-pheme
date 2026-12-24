@@ -208,6 +208,7 @@ pub mod tests {
 			unchanged: Vec::new(),
 			source: Source::Project,
 			marker: None,
+			more: false,
 		}
 	}
 

@@ -242,6 +242,7 @@ mod tests {
 			unchanged: Vec::new(),
 			source: Source::Outside,
 			marker: None,
+			more: false,
 		}
 	}
 

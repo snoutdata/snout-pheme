@@ -13,20 +13,29 @@
 //!
 //! A record is `u32 length (LE), u32 crc32c of the body (LE), body (the event as JSON)`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, watch};
 
 use crate::event::{Event, Position, now_micros, parse_rfc3339_micros};
 use crate::s3::S3;
 
+/// The owner's words while the log takes nothing more. Both end by themselves.
+pub const LOG_FULL: &str = "Changes are coming in faster than they can be stored. Your stream waits a moment and goes on by itself.";
+pub const NOT_STORED: &str = "Changes cannot be stored right now. Your stream waits and goes on by itself. Your changes are kept meanwhile, but not forever.";
+
 /// A segment is sealed at this size even within its second.
 const SEAL_BYTES: usize = 4 * 1024 * 1024;
+/// One read gives about this much at most (`Event::weight`); a change larger than it comes alone.
+pub const READ_BYTES: usize = 4 * 1024 * 1024;
+/// Where the last reads ended, kept for the next ones: a few a connector.
+const MARKS: usize = 64;
 /// How often the open segment is sealed and shipped.
 pub const SEAL_EVERY: Duration = Duration::from_secs(1);
 /// Object storage refusing for longer than this stops the readers (the log cannot be written).
@@ -64,6 +73,8 @@ pub struct Store {
 	pub budget: u64,
 	/// Bytes of sealed segments on the local disk (this process's: the directory starts empty).
 	used: AtomicU64,
+	/// Of those, the batches being delivered.
+	given: AtomicU64,
 	/// Bytes of every log's open segment, not yet on the disk.
 	open: AtomicU64,
 }
@@ -76,12 +87,36 @@ impl Store {
 			dir,
 			budget,
 			used: AtomicU64::new(0),
+			given: AtomicU64::new(0),
 			open: AtomicU64::new(0),
 		})
 	}
 
 	pub fn used(&self) -> u64 {
 		self.used.load(Ordering::Relaxed)
+	}
+
+	/// Where the batches being delivered are, the large ones (`turns.rs`).
+	pub fn given_dir(&self) -> PathBuf {
+		self.dir.join("given")
+	}
+
+	/// Room on the disk for a batch of these bytes, which counts as the log's own. With the log full there is still some: a
+	/// log that waits for a delivery to end would otherwise wait for itself.
+	pub fn given_more(&self, bytes: u64) -> bool {
+		const ALWAYS: u64 = 128 * 1024 * 1024;
+		let given = self.given.fetch_add(bytes, Ordering::Relaxed);
+		if given > 0 && given + bytes > ALWAYS && self.held() + bytes > self.budget {
+			self.given.fetch_sub(bytes, Ordering::Relaxed);
+			return false;
+		}
+		self.used.fetch_add(bytes, Ordering::Relaxed);
+		true
+	}
+
+	pub fn given_less(&self, bytes: u64) {
+		self.given.fetch_sub(bytes, Ordering::Relaxed);
+		self.used.fetch_sub(bytes, Ordering::Relaxed);
 	}
 
 	/// Everything the local log holds or is about to write: what the budget limits.
@@ -99,16 +134,77 @@ impl Store {
 
 /// One record.
 pub fn encode(event: &Event, out: &mut Vec<u8>) {
-	let body = serde_json::to_vec(event).unwrap_or_default();
+	let body = crate::event::json_bytes(event).unwrap_or_default();
+	out.reserve(body.len() + 8);
 	out.extend_from_slice(&(body.len() as u32).to_le_bytes());
 	out.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
 	out.extend_from_slice(&body);
 }
 
+/// Write a segment, and wait for the disk to have a large one: what a file was given and the disk has not taken yet counts
+/// as this container's memory, and cannot be freed when that runs out. A slow disk slows the reader down instead.
+async fn write_out(path: &Path, data: &[u8]) -> std::io::Result<()> {
+	const WAITS_FROM: usize = 1024 * 1024;
+	let mut file = tokio::fs::File::create(path).await?;
+	file.write_all(data).await?;
+	file.flush().await?;
+	if data.len() >= WAITS_FROM {
+		file.sync_data().await?;
+	}
+	Ok(())
+}
+
 /// Every record of a segment, checked.
-pub fn decode(mut data: &[u8]) -> Result<Vec<Event>, LogError> {
-	let mut events = Vec::new();
-	while !data.is_empty() {
+pub fn decode(data: &[u8]) -> Result<Vec<Event>, LogError> {
+	let mut all = Reading::new(Position::ZERO, usize::MAX, usize::MAX);
+	all.whole = true;
+	all.take(data)?;
+	Ok(all.events)
+}
+
+/// Changes being read in order, until there are enough.
+struct Reading {
+	after: Position,
+	max: usize,
+	room: usize,
+	/// Every record, whatever its position.
+	whole: bool,
+	events: Vec<Event>,
+}
+
+impl Reading {
+	fn new(after: Position, max: usize, room: usize) -> Reading {
+		Reading {
+			after,
+			max,
+			room,
+			whole: false,
+			events: Vec::new(),
+		}
+	}
+
+	fn full(&self) -> bool {
+		self.events.len() >= self.max || self.room == 0
+	}
+
+	/// The next records, from the first of `data`; how many bytes of it were read.
+	fn take(&mut self, data: &[u8]) -> Result<usize, LogError> {
+		let mut at = 0;
+		while at < data.len() && !self.full() {
+			let (event, size) = record(&data[at..])?;
+			at += size;
+			if self.whole || event.position().is_some_and(|p| p > self.after) {
+				self.room = self.room.saturating_sub(event.weight());
+				self.events.push(event);
+			}
+		}
+		Ok(at)
+	}
+}
+
+/// The first record of `data`, checked, and its size.
+fn record(data: &[u8]) -> Result<(Event, usize), LogError> {
+	{
 		if data.len() < 8 {
 			return Err(LogError::Damaged("a record is cut short".into()));
 		}
@@ -122,10 +218,9 @@ pub fn decode(mut data: &[u8]) -> Result<Vec<Event>, LogError> {
 				"a record's checksum does not match".into(),
 			));
 		}
-		events.push(serde_json::from_slice(body).map_err(|e| LogError::Damaged(e.to_string()))?);
-		data = &data[8 + len..];
+		let event = serde_json::from_slice(body).map_err(|e| LogError::Damaged(e.to_string()))?;
+		Ok((event, 8 + len))
 	}
-	Ok(events)
 }
 
 /// `<last>_<first>.seg`.
@@ -173,8 +268,12 @@ struct Segment {
 }
 
 struct Inner {
-	open: Vec<Event>,
-	open_bytes: usize,
+	/// The open segment's records, as they will be on the disk, and the first one's place and commit time.
+	open: Vec<u8>,
+	open_first: Option<(Position, i64)>,
+	/// Where a read that ended at a position ended: in the segment that begins at the second, so many bytes in. The next
+	/// read from there decodes nothing twice.
+	marks: VecDeque<(Position, Position, usize)>,
 	/// Sealed segments on the local disk, by first position.
 	local: BTreeMap<Position, Segment>,
 	/// The local copy is complete from here on (everything after it is local or open).
@@ -186,8 +285,8 @@ struct Inner {
 	failing_since: Option<(Instant, String)>,
 	/// Since when the local disk has refused a seal, and why.
 	seal_failing: Option<(Instant, String)>,
-	/// One segment read back from object storage, decoded.
-	cache: Option<(String, Arc<Vec<Event>>)>,
+	/// One segment read back from object storage.
+	cache: Option<(String, Bytes)>,
 	/// The last stored transaction (its commit lsn and xid), while the node has not begun it again: kept
 	/// at an open whose slot restarts before it, so a node that never had it (a promoted copy) is caught
 	/// rather than its own changes in that range taken for repeats.
@@ -200,6 +299,25 @@ struct Inner {
 	/// The last position of the newest segment in object storage, the next one's `previous`; none when
 	/// not known (no `~head` yet).
 	last_stored: Option<Position>,
+	/// The word the log last said that it waits with.
+	told_waiting: Option<&'static str>,
+}
+
+impl Inner {
+	/// Where a read after `after` starts: the segment, and how far into it.
+	fn mark(&self, after: Position) -> Option<(Position, usize)> {
+		let found = self.marks.iter().find(|(at, ..)| *at == after);
+		found.map(|(_, segment, n)| (*segment, *n))
+	}
+}
+
+/// A file from `from` on.
+async fn read_file(path: &Path, from: usize) -> std::io::Result<Vec<u8>> {
+	let mut file = tokio::fs::File::open(path).await?;
+	file.seek(std::io::SeekFrom::Start(from as u64)).await?;
+	let mut data = Vec::new();
+	file.read_to_end(&mut data).await?;
+	Ok(data)
 }
 
 /// One node's log in one pipeline.
@@ -248,7 +366,7 @@ impl NodeLog {
 	/// Bytes of this node's log on the local disk: its kept segments and the open one.
 	pub async fn local_bytes(&self) -> u64 {
 		let inner = self.inner.lock().await;
-		inner.local.values().map(|s| s.bytes).sum::<u64>() + inner.open_bytes as u64
+		inner.local.values().map(|s| s.bytes).sum::<u64>() + inner.open.len() as u64
 	}
 
 	/// What the last count found, if one ran.
@@ -267,6 +385,40 @@ impl NodeLog {
 	/// `<pipeline>/<node>.head`, beside the node's prefix and never under it, so no listing of segments sees it.
 	fn head_key(store: &Store, pipeline: &str, node: &str) -> String {
 		format!("{}{pipeline}/{}.head", store.prefix, node_dir(node))
+	}
+
+	/// Delete all that is stored of a node: what an earlier stream under this name left, before a new one starts.
+	/// The segments first and the head last, so one that stops midway is found and finished at the next start.
+	/// Returns how many segments there were.
+	pub async fn forget(store: &Arc<Store>, pipeline: &str, node: &str) -> Result<u64, LogError> {
+		let storage = |e: crate::s3::S3Error| LogError::Storage(e.to_string());
+		let prefix = Self::object_prefix(store, pipeline, node);
+		let mut gone = 0;
+		loop {
+			let page = store
+				.s3
+				.list_after(&prefix, None, 1000)
+				.await
+				.map_err(storage)?;
+			if page.is_empty() {
+				break;
+			}
+			gone += page.len() as u64;
+			for some in page.chunks(16) {
+				let mut deletes = tokio::task::JoinSet::new();
+				for object in some {
+					let (store, key) = (store.clone(), object.key.clone());
+					deletes.spawn(async move { store.s3.delete(&key).await });
+				}
+				while let Some(done) = deletes.join_next().await {
+					done.map_err(|e| LogError::Storage(e.to_string()))?
+						.map_err(storage)?;
+				}
+			}
+		}
+		let head = Self::head_key(store, pipeline, node);
+		store.s3.delete(&head).await.map_err(storage)?;
+		Ok(gone)
 	}
 
 	fn local_dir(&self) -> PathBuf {
@@ -388,7 +540,8 @@ impl NodeLog {
 			node: node.to_string(),
 			inner: Mutex::new(Inner {
 				open: Vec::new(),
-				open_bytes: 0,
+				open_first: None,
+				marks: VecDeque::new(),
 				local: BTreeMap::new(),
 				local_from: shipped,
 				last_appended: shipped,
@@ -401,6 +554,7 @@ impl NodeLog {
 				opened_at: confirmed,
 				last_xid: expect.and_then(|(_, xid)| xid),
 				last_stored,
+				told_waiting: None,
 			}),
 			appended: watch::channel(shipped).0,
 			shipping: std::sync::atomic::AtomicBool::new(false),
@@ -419,10 +573,14 @@ impl NodeLog {
 	/// restart the slot sends again what object storage already has. Refused whole, with nothing
 	/// appended, when the changes would take the local log past its budget.
 	pub async fn append(&self, events: Vec<Event>) -> Result<(), LogError> {
+		// Not only every second (`tick`): a fast writer fills the room a second had left while there are stored segments
+		// that may go.
+		self.evict().await;
 		let mut inner = self.inner.lock().await;
 		let mut last = inner.last_appended;
-		let mut new = Vec::with_capacity(events.len());
-		let mut bytes = 0usize;
+		let mut first = None;
+		let mut xid = None;
+		let mut data = Vec::new();
 		for event in events {
 			let Some(position) = event.position() else {
 				continue;
@@ -430,23 +588,32 @@ impl NodeLog {
 			if position <= last {
 				continue;
 			}
-			bytes += serde_json::to_vec(&event).map_or(0, |v| v.len() + 8);
+			if first.is_none() {
+				let commit = parse_rfc3339_micros(&event.commit_time).unwrap_or_else(now_micros);
+				first = Some((position, commit));
+			}
+			encode(&event, &mut data);
 			last = position;
-			new.push(event);
+			xid = event.xid;
 		}
-		if new.is_empty() {
+		if first.is_none() {
 			return Ok(());
 		}
+		let bytes = data.len();
 		let held = self.store.held();
 		if held + bytes as u64 > self.store.budget {
 			return Err(LogError::Full(held, self.store.budget));
 		}
 		self.store.open.fetch_add(bytes as u64, Ordering::Relaxed);
-		inner.open_bytes += bytes;
 		inner.last_appended = last;
-		inner.last_xid = new.last().and_then(|e| e.xid);
-		inner.open.extend(new);
-		let full = inner.open_bytes >= SEAL_BYTES;
+		inner.last_xid = xid;
+		if inner.open.is_empty() {
+			inner.open = data;
+			inner.open_first = first;
+		} else {
+			inner.open.extend_from_slice(&data);
+		}
+		let full = inner.open.len() >= SEAL_BYTES;
 		drop(inner);
 		self.appended.send_replace(last);
 		if full {
@@ -492,20 +659,37 @@ impl NodeLog {
 	}
 
 	/// Whether the readers may go on: no for a minute of refusals, or too much unshipped.
+	/// The word is the owner's; what is behind it goes to our log, once each time it begins.
 	pub async fn writable(&self) -> Result<(), String> {
-		let inner = self.inner.lock().await;
+		let mut inner = self.inner.lock().await;
+		let refused = self.refusal(&inner);
+		let word = refused.as_ref().map(|(word, _)| *word);
+		if word != inner.told_waiting {
+			inner.told_waiting = word;
+			if let Some((_, why)) = &refused {
+				tracing::warn!(pipeline = %self.pipeline, node = %self.node, "waiting: {why}");
+			}
+		}
+		word.map_or(Ok(()), |word| Err(word.to_string()))
+	}
+
+	/// Why nothing more can be taken now: the owner's sentence, and the numbers.
+	fn refusal(&self, inner: &Inner) -> Option<(&'static str, String)> {
 		if let Some((since, error)) = inner.failing_since.as_ref().or(inner.seal_failing.as_ref())
 			&& since.elapsed() > SHIP_FAILING
 		{
-			return Err(format!(
-				"the log has been refused for {} s: {error}",
-				since.elapsed().as_secs()
+			return Some((
+				NOT_STORED,
+				format!(
+					"the log has been refused for {} s: {error}",
+					since.elapsed().as_secs()
+				),
 			));
 		}
 		if self.store.held() >= self.store.budget {
-			return Err(format!(
-				"the local log is full ({} bytes)",
-				self.store.budget
+			return Some((
+				LOG_FULL,
+				format!("the local log is full ({} bytes)", self.store.budget),
 			));
 		}
 		let unshipped: u64 = inner
@@ -514,60 +698,45 @@ impl NodeLog {
 			.filter(|s| !s.shipped)
 			.map(|s| s.bytes)
 			.sum::<u64>()
-			+ inner.open_bytes as u64;
+			+ inner.open.len() as u64;
 		if unshipped > UNSHIPPED_BYTES {
-			return Err(format!("{unshipped} bytes of the log wait to be shipped"));
+			return Some((
+				LOG_FULL,
+				format!("{unshipped} bytes of the log wait to be shipped"),
+			));
 		}
-		Ok(())
+		None
 	}
 
 	/// Write the open segment to the local disk.
 	async fn seal(&self) -> Result<(), LogError> {
 		let mut inner = self.inner.lock().await;
-		if inner.open.is_empty() {
-			return Ok(());
-		}
-		let events = std::mem::take(&mut inner.open);
-		let taken = std::mem::take(&mut inner.open_bytes);
-		let (Some(first), Some(last)) = (
-			events.first().and_then(Event::position),
-			events.last().and_then(Event::position),
-		) else {
-			self.store.open.fetch_sub(taken as u64, Ordering::Relaxed);
+		let Some((first, first_commit)) = inner.open_first else {
 			return Ok(());
 		};
-		let mut data = Vec::new();
-		for e in &events {
-			encode(e, &mut data);
-		}
+		let last = inner.last_appended;
 		let path = self.local_dir().join(segment_name(first, last));
-		if let Err(e) = tokio::fs::write(&path, &data).await {
+		if let Err(e) = write_out(&path, &inner.open).await {
 			// The disk refused: keep the changes open and try again next second. It counts as a
 			// refusal, so `writable` stops the readers before memory grows without bound.
 			let error = format!("{}: {e}", path.display());
-			inner.open_bytes = taken;
-			inner.open = events;
 			if inner.seal_failing.is_none() {
 				inner.seal_failing = Some((Instant::now(), error.clone()));
 			}
 			return Err(LogError::Storage(error));
 		}
+		let bytes = std::mem::take(&mut inner.open).len() as u64;
+		inner.open_first = None;
 		inner.seal_failing = None;
-		self.store.open.fetch_sub(taken as u64, Ordering::Relaxed);
-		self.store
-			.used
-			.fetch_add(data.len() as u64, Ordering::Relaxed);
-		let first_commit = events
-			.first()
-			.and_then(|e| parse_rfc3339_micros(&e.commit_time))
-			.unwrap_or_else(now_micros);
+		self.store.open.fetch_sub(bytes, Ordering::Relaxed);
+		self.store.used.fetch_add(bytes, Ordering::Relaxed);
 		inner.local.insert(
 			first,
 			Segment {
 				first,
 				last,
 				path: Some(path),
-				bytes: data.len() as u64,
+				bytes,
 				shipped: false,
 				first_commit,
 			},
@@ -730,12 +899,7 @@ impl NodeLog {
 			.values()
 			.find(|s| !s.shipped)
 			.map(|s| s.first_commit)
-			.or_else(|| {
-				inner
-					.open
-					.first()
-					.and_then(|e| parse_rfc3339_micros(&e.commit_time))
-			});
+			.or_else(|| inner.open_first.map(|(_, commit)| commit));
 		oldest.map_or(0, |t| (now_micros() - t).max(0) as u64)
 	}
 
@@ -746,7 +910,12 @@ impl NodeLog {
 	/// `read_after` from the local copy alone: none when `after` is before it (only object storage holds
 	/// that), or on any error. For the status, which never waits on object storage.
 	pub async fn read_after_held(&self, after: Position, max: usize) -> Option<Vec<Event>> {
-		self.read_from(after, max, false).await.ok()
+		self.read_from(after, max, READ_BYTES, false).await.ok()
+	}
+
+	/// Whether what follows `after` is read back from object storage.
+	pub async fn is_far(&self, after: Position) -> bool {
+		after < self.inner.lock().await.local_from
 	}
 
 	/// Since when object storage has refused or not answered this log's writes, and its last error.
@@ -764,36 +933,90 @@ impl NodeLog {
 	/// is older than the local copy comes only from object storage, and the local files and the
 	/// open segment are taken under one lock, so a seal between them cannot hide a change.
 	pub async fn read_after(&self, after: Position, max: usize) -> Result<Vec<Event>, LogError> {
-		self.read_from(after, max, true).await
+		self.read_from(after, max, READ_BYTES, true).await
+	}
+
+	/// As `read_after`, and no source transaction is cut that fits in one read (`READ_BYTES`), whatever `max` says: `max` or
+	/// more changes, up to a transaction's end. A larger one comes in parts. One whose rest is not in the log yet
+	/// (`Event::more`) is left for later; its commit time is told then.
+	///
+	/// What a Pheme before 0.1.5 stored has no such mark: a transaction it logged in parts may be cut where the log ended.
+	pub async fn read_transactions(
+		&self,
+		after: Position,
+		max: usize,
+	) -> Result<(Vec<Event>, Option<i64>), LogError> {
+		// One more than asked for: it tells whether the one before it was its transaction's last.
+		let mut events = self.read_after(after, max.saturating_add(1)).await?;
+		let mut step = 16;
+		loop {
+			let Some((last, at)) = events.last().and_then(|e| Some((e, e.position()?))) else {
+				return Ok((events, None));
+			};
+			let begins = events
+				.iter()
+				.rposition(|e| !e.with(last))
+				.map_or(0, |i| i + 1);
+			let begins = begins.min(events.len() - 1);
+			// Those before the last one's transaction are whole.
+			if begins >= max {
+				events.truncate(begins);
+				return Ok((events, None));
+			}
+			let room = READ_BYTES.saturating_sub(events.iter().map(Event::weight).sum());
+			if room == 0 {
+				// The next read has it whole, if it fits in one.
+				if begins > 0 {
+					events.truncate(begins);
+				}
+				return Ok((events, None));
+			}
+			let ends = at == self.last_appended();
+			let rest = if ends {
+				Vec::new()
+			} else {
+				self.read_from(at, step, room, true).await?
+			};
+			if rest.is_empty() {
+				if !last.more {
+					return Ok((events, None));
+				}
+				let waits = parse_rfc3339_micros(&last.commit_time);
+				events.truncate(begins);
+				return Ok((events, waits));
+			}
+			step = (step * 4).min(1000);
+			events.extend(rest);
+		}
 	}
 
 	async fn read_from(
 		&self,
 		after: Position,
 		max: usize,
+		room: usize,
 		remote_ok: bool,
 	) -> Result<Vec<Event>, LogError> {
 		// The floor, where the local copy starts, its segments and the open changes, under one lock:
 		// an eviction between them would move the start past a segment this read then skips.
-		let (floor, local_from, paths, open): (Position, Position, Vec<PathBuf>, Vec<Event>) = {
+		let (floor, local_from, paths, open, mark) = {
 			let inner = self.inner.lock().await;
-			(
-				inner.floor,
-				inner.local_from,
-				inner
-					.local
-					.values()
-					.filter(|s| s.last > after)
-					.filter_map(|s| s.path.clone())
-					.collect(),
-				inner
-					.open
-					.iter()
-					.filter(|e| e.position().is_some_and(|p| p > after))
-					.take(max)
-					.cloned()
-					.collect(),
-			)
+			let mark = inner.mark(after);
+			let paths: Vec<(Position, PathBuf)> = inner
+				.local
+				.values()
+				.filter(|s| s.last > after)
+				.filter_map(|s| s.path.clone().map(|p| (s.first, p)))
+				.collect();
+			// The open ones when no segment comes before them; else the next read has them.
+			let open = inner
+				.open_first
+				.filter(|_| paths.is_empty())
+				.map(|(first, _)| {
+					let from = mark.filter(|(s, _)| *s == first).map_or(0, |(_, n)| n);
+					(first, from, inner.open[from..].to_vec())
+				});
+			(inner.floor, inner.local_from, paths, open, mark)
 		};
 		if after < floor {
 			return Err(LogError::Gap(floor));
@@ -805,7 +1028,7 @@ impl NodeLog {
 			// Everything before `local_from` that was ever logged is in object storage. Nothing
 			// listed after `after` means nothing was logged between (a quiet database whose slot
 			// moved on, then a restart): the local copy follows on.
-			let remote = self.read_remote(after, max).await;
+			let remote = self.read_remote(after, max, room).await;
 			// Retention saves and sets the floor before it deletes: read again, a floor that moved past
 			// `after` while the listing ran means what it listed may follow a deleted segment.
 			let floor_now = self.inner.lock().await.floor;
@@ -830,33 +1053,77 @@ impl NodeLog {
 				}
 			}
 		}
-		let mut out = Vec::new();
-		for path in paths {
-			if out.len() >= max {
-				return Ok(out);
-			}
-			// A segment evicted meanwhile is read back from object storage next time; what follows
-			// it is not served now, so nothing is skipped.
-			let Ok(data) = tokio::fs::read(&path).await else {
-				return Ok(out);
-			};
-			for e in decode(&data)? {
-				if out.len() < max && e.position().is_some_and(|p| p > after) {
-					out.push(e);
-				}
-			}
-		}
-		for e in open {
-			if out.len() >= max {
+		let mut reading = Reading::new(after, max, room);
+		let mut ended = None;
+		for (first, path) in paths {
+			if reading.full() {
 				break;
 			}
-			if e.position()
-				.is_some_and(|p| out.last().and_then(Event::position).is_none_or(|l| p > l))
-			{
-				out.push(e);
-			}
+			let from = mark.filter(|(s, _)| *s == first).map_or(0, |(_, n)| n);
+			// A segment evicted meanwhile is read back from object storage next time; what follows
+			// it is not served now, so nothing is skipped.
+			let Ok(data) = read_file(&path, from).await else {
+				return Ok(reading.events);
+			};
+			ended = Some((first, from + reading.take(&data)?));
 		}
-		Ok(out)
+		if let Some((first, from, data)) = open {
+			ended = Some((first, from + reading.take(&data)?));
+		}
+		self.marked(&reading.events, ended).await;
+		Ok(reading.events)
+	}
+
+	/// The next read after these starts where this one ended.
+	async fn marked(&self, events: &[Event], ended: Option<(Position, usize)>) {
+		if let (Some(last), Some((segment, at))) = (events.last().and_then(Event::position), ended)
+		{
+			let mut inner = self.inner.lock().await;
+			inner.marks.retain(|(after, ..)| *after != last);
+			if inner.marks.len() >= MARKS {
+				inner.marks.pop_front();
+			}
+			inner.marks.push_back((last, segment, at));
+		}
+	}
+
+	/// The stored segment that holds the first change after `after`: its last position, and when it was stored, which
+	/// is what `retain_with` goes by. None when nothing stored is after `after`. Lists object storage, and reads no
+	/// segment. A `Gap` when some of what is after `after` is deleted already.
+	pub async fn next_stored(
+		&self,
+		after: Position,
+	) -> Result<Option<(Position, Option<i64>)>, LogError> {
+		let (floor, last_stored) = {
+			let inner = self.inner.lock().await;
+			(inner.floor, inner.last_stored)
+		};
+		if after < floor {
+			return Err(LogError::Gap(floor));
+		}
+		if after >= self.shipped() || last_stored.is_some_and(|l| l <= after) {
+			return Ok(None);
+		}
+		let prefix = Self::object_prefix(&self.store, &self.pipeline, &self.node);
+		let next = self
+			.store
+			.s3
+			.list_after(&prefix, Some(&format!("{prefix}{}_~", after.key())), 4)
+			.await
+			.map_err(|e| LogError::Storage(e.to_string()))?
+			.into_iter()
+			.find_map(|o| {
+				let (_, last) = parse_segment_name(&o.key).filter(|(_, last)| *last > after)?;
+				Some((last, o.last_modified, parse_segment_previous(&o.key)))
+			});
+		match next {
+			Some((_, _, Some(previous))) if previous > after => Err(LogError::Gap(previous)),
+			Some((last, stored, _)) => Ok(Some((last, stored))),
+			None => match last_stored {
+				Some(l) => Err(LogError::Gap(l)),
+				None => Ok(None),
+			},
+		}
 	}
 
 	/// The first segment in object storage holding a change after `after`, from it up to `max`
@@ -868,6 +1135,7 @@ impl NodeLog {
 		&self,
 		after: Position,
 		max: usize,
+		room: usize,
 	) -> Result<Option<Vec<Event>>, LogError> {
 		let prefix = Self::object_prefix(&self.store, &self.pipeline, &self.node);
 		let objects = self
@@ -891,16 +1159,18 @@ impl NodeLog {
 		{
 			return Err(LogError::Gap(previous));
 		}
+		let mark;
 		let cached = {
 			let inner = self.inner.lock().await;
+			mark = inner.mark(after);
 			inner
 				.cache
 				.as_ref()
 				.filter(|(k, _)| *k == object.key)
-				.map(|(_, e)| e.clone())
+				.map(|(_, data)| data.clone())
 		};
-		let events = match cached {
-			Some(e) => e,
+		let data = match cached {
+			Some(data) => data,
 			None => {
 				let data = self
 					.store
@@ -909,21 +1179,19 @@ impl NodeLog {
 					.await
 					.map_err(|e| LogError::Storage(e.to_string()))?
 					.ok_or_else(|| LogError::Storage(format!("{} is gone", object.key)))?;
-				let events = Arc::new(decode(&data)?);
-				self.inner.lock().await.cache = Some((object.key.clone(), events.clone()));
-				events
+				self.inner.lock().await.cache = Some((object.key.clone(), data.clone()));
+				data
 			}
 		};
-		Ok(Some(
-			events
-				.iter()
-				.filter(|e| e.position().is_some_and(|p| p > after))
-				.take(max)
-				.cloned()
-				.collect(),
-		))
+		let first = parse_segment_name(&object.key).map(|(first, _)| first);
+		let from = mark
+			.filter(|(s, n)| Some(*s) == first && *n <= data.len())
+			.map_or(0, |(_, n)| n);
+		let mut reading = Reading::new(after, max, room);
+		let at = from + reading.take(&data[from..])?;
+		self.marked(&reading.events, first.map(|f| (f, at))).await;
+		Ok(Some(reading.events))
 	}
-
 	/// Retention with nowhere to save the floor (tests).
 	#[cfg(test)]
 	pub async fn retain(&self, days: u32) -> Result<Option<Position>, LogError> {
@@ -1067,7 +1335,8 @@ pub(crate) mod tests {
 			node: "home".into(),
 			inner: Mutex::new(Inner {
 				open: Vec::new(),
-				open_bytes: 0,
+				open_first: None,
+				marks: VecDeque::new(),
 				local: BTreeMap::new(),
 				local_from: shipped,
 				last_appended: shipped,
@@ -1080,6 +1349,7 @@ pub(crate) mod tests {
 				opened_at: Position::ZERO,
 				last_xid: expect.and_then(|(_, xid)| xid),
 				last_stored: None,
+				told_waiting: None,
 			}),
 			appended: watch::channel(shipped).0,
 			shipping: std::sync::atomic::AtomicBool::new(false),
@@ -1606,6 +1876,96 @@ pub(crate) mod tests {
 	}
 
 	#[tokio::test]
+	async fn the_oldest_stored_change_after_a_place_is_the_one_retention_deletes_first() {
+		let dir = std::env::temp_dir().join(format!("pheme-next-stored-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).expect("a directory");
+		std::fs::write(
+			dir.join("aws.json"),
+			r#"{"accessKeyId":"k","secretAccessKey":"s"}"#,
+		)
+		.expect("credentials");
+		let p = |lsn| Position::new(lsn, 0);
+		let names: Vec<String> = [(10, 19, None), (20, 29, Some(19)), (30, 39, Some(29))]
+			.iter()
+			.map(|(f, l, before)| {
+				format!(
+					"p/p_1/home/{}",
+					stored_segment_name(p(*f), p(*l), before.map(p))
+				)
+			})
+			.collect();
+		let (address, objects) = stand_in(&names, 5, &names[2..]).await;
+		let s3 = crate::s3::S3::new(
+			"b".into(),
+			"us-west-2".into(),
+			Some(address),
+			dir.join("aws.json"),
+		);
+		let log = log_on(s3, 1 << 20, &dir, p(100), None);
+		log.inner.lock().await.last_stored = Some(p(39));
+		let days = |at: Option<(Position, Option<i64>)>| {
+			at.map(|(last, t)| (last, (now_micros() - t.expect("a time")) / 86_400_000_000))
+		};
+		let next = |at: u64| log.next_stored(p(at));
+		assert_eq!(days(next(9).await.expect("listed")), Some((p(19), 5)));
+		// In the middle of a segment: that one, not the next; at its end, the next.
+		assert_eq!(days(next(24).await.expect("listed")), Some((p(29), 5)));
+		assert_eq!(days(next(29).await.expect("listed")), Some((p(39), 0)));
+		// Everything stored is behind it, however far the slot is past it: a quiet database.
+		assert_eq!(next(39).await.expect("listed"), None);
+		assert_eq!(next(70).await.expect("listed"), None);
+		assert_eq!(next(100).await.expect("listed"), None);
+		// A segment it needs is gone, whether or not the floor says so.
+		objects.lock().expect("the objects").remove(&names[1]);
+		assert!(matches!(next(24).await, Err(LogError::Gap(_))));
+		objects.lock().expect("the objects").clear();
+		assert!(matches!(next(35).await, Err(LogError::Gap(_))));
+		log.inner.lock().await.floor = p(29);
+		assert!(matches!(next(24).await, Err(LogError::Gap(_))));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[tokio::test]
+	async fn what_an_earlier_stream_stored_of_a_node_goes_whole_and_no_other_nodes() {
+		let dir = std::env::temp_dir().join(format!("pheme-forget-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).expect("a directory");
+		std::fs::write(
+			dir.join("aws.json"),
+			r#"{"accessKeyId":"k","secretAccessKey":"s"}"#,
+		)
+		.expect("credentials");
+		let p = |lsn| Position::new(lsn, 0);
+		let mut names: Vec<String> = (1..=40)
+			.map(|n| format!("p/p_1/home/{}", segment_name(p(n * 10), p(n * 10 + 9))))
+			.collect();
+		names.push(format!("p/p_1/home2/{}", segment_name(p(10), p(19))));
+		names.push(format!("p/p_2/home/{}", segment_name(p(10), p(19))));
+		names.push(format!("p2/p_1/home/{}", segment_name(p(10), p(19))));
+		let (address, objects) = stand_in(&names, 1, &[]).await;
+		let s3 = crate::s3::S3::new(
+			"b".into(),
+			"us-west-2".into(),
+			Some(address),
+			dir.join("aws.json"),
+		);
+		let log = log_on(s3, 1 << 20, &dir, p(0), None);
+		let forgot = NodeLog::forget(&log.store, "p_1", "home").await;
+		assert_eq!(forgot.expect("deleted"), 40);
+		let left: Vec<String> = objects
+			.lock()
+			.expect("the objects")
+			.keys()
+			.cloned()
+			.collect();
+		assert_eq!(left, names[40..].to_vec());
+		let again = NodeLog::forget(&log.store, "p_1", "home").await;
+		assert_eq!(again.expect("nothing left"), 0);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[tokio::test]
 	async fn retention_never_deletes_the_newest_segment() {
 		let dir = std::env::temp_dir().join(format!("pheme-retain-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
@@ -1734,6 +2094,139 @@ pub(crate) mod tests {
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
+	/// For another Postgres: whole transactions, whatever was asked for, over sealed and open segments; the one whose
+	/// rest is to come is left; the one no read can hold comes in parts.
+	#[tokio::test]
+	async fn a_transaction_that_fits_is_read_whole() {
+		let dir = std::env::temp_dir().join(format!("pheme-whole-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(dir.join("log").join("p_1").join("home")).expect("a directory");
+		let log = unshipped_log(1 << 30, &dir);
+		let of = |lsn: u64, seqs: std::ops::Range<u32>, size: usize, more: bool| -> Vec<Event> {
+			let mut all: Vec<Event> = seqs
+				.map(|seq| {
+					let mut e = change(lsn);
+					e.id = Event::make_id("home", Position::new(lsn, seq));
+					e.seq = seq;
+					e.after = Some(serde_json::Map::from_iter([(
+						"x".to_string(),
+						"y".repeat(size).into(),
+					)]));
+					e
+				})
+				.collect();
+			all.last_mut().expect("some").more = more;
+			all
+		};
+		let places = |events: &[Event]| -> Vec<(u64, u32)> {
+			let at = events.iter().filter_map(Event::position);
+			at.map(|p| (p.lsn, p.seq)).collect()
+		};
+		log.append(of(10, 0..1, 10, false)).await.expect("one");
+		log.append(of(20, 0..3, 10, true))
+			.await
+			.expect("its first piece");
+		// One asked for: one given, and not the next, which is not whole yet.
+		let (some, waits) = log
+			.read_transactions(Position::ZERO, 1)
+			.await
+			.expect("read");
+		assert_eq!((places(&some), waits), (vec![(10, 0)], None));
+		let (some, _) = log
+			.read_transactions(Position::ZERO, 9)
+			.await
+			.expect("read");
+		assert_eq!(places(&some), vec![(10, 0)]);
+		// Nothing but it: nothing yet, and its commit time is known.
+		let after = Position::new(10, 0);
+		let (some, waits) = log.read_transactions(after, 1).await.expect("read");
+		assert!(some.is_empty() && waits.is_some());
+		// Its rest, in another segment: all of it, though one was asked for, and nobody waits for the next one.
+		log.seal().await.expect("sealed");
+		log.append(of(20, 3..40, 10, false))
+			.await
+			.expect("its rest");
+		let (some, waits) = log.read_transactions(after, 1).await.expect("read");
+		assert_eq!((some.len(), waits), (40, None));
+		// Two transactions, asked for 41 changes: the second whole too.
+		log.append(of(30, 0..5, 10, false)).await.expect("another");
+		let (some, _) = log.read_transactions(after, 41).await.expect("read");
+		assert_eq!(some.len(), 45);
+		// One of 3 MB after others is not cut by the room they took: it comes with the next read, whole.
+		log.append(of(40, 0..2, 1 << 20, false))
+			.await
+			.expect("2 MB");
+		log.append(of(50, 0..3, 1 << 20, false))
+			.await
+			.expect("3 MB");
+		let (some, _) = log
+			.read_transactions(Position::new(30, 4), 100)
+			.await
+			.expect("read");
+		assert_eq!(places(&some), vec![(40, 0), (40, 1)]);
+		let (some, _) = log
+			.read_transactions(Position::new(40, 1), 1)
+			.await
+			.expect("read");
+		assert_eq!(some.len(), 3);
+		// One of 12 MB comes in parts, before its end is there too.
+		log.append(of(60, 0..6, 1 << 20, false))
+			.await
+			.expect("6 MB");
+		let after = Position::new(50, 2);
+		let (some, _) = log.read_transactions(after, 1).await.expect("read");
+		assert!((4..6).contains(&some.len()), "{}", some.len());
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[tokio::test]
+	async fn every_change_is_read_once_whatever_is_open_or_sealed() {
+		let dir = std::env::temp_dir().join(format!("pheme-marks-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(dir.join("log").join("p_1").join("home")).expect("a directory");
+		let log = unshipped_log(1 << 30, &dir);
+		let (mut at, mut read) = (Position::ZERO, Vec::new());
+		for lsn in 1..=300u64 {
+			let mut e = change(lsn);
+			// Every 50th is larger than a read gives: it comes alone.
+			let size = if lsn % 50 == 0 { READ_BYTES + 1 } else { 10 };
+			let mut row = serde_json::Map::new();
+			row.insert("v".into(), "x".repeat(size).into());
+			e.after = Some(row);
+			log.append(vec![e]).await.expect("room");
+			if lsn % 37 == 0 {
+				log.seal().await.expect("sealed");
+			}
+			if lsn % 3 == 0 {
+				let some = log.read_after(at, 2).await.expect("read");
+				let weight: usize = some.iter().map(Event::weight).sum();
+				assert!(some.len() <= 1 || weight < 2 * READ_BYTES + 1000);
+				at = some.last().and_then(Event::position).unwrap_or(at);
+				read.extend(some.iter().filter_map(|e| e.position().map(|p| p.lsn)));
+			}
+		}
+		loop {
+			let some = log.read_after(at, 7).await.expect("read");
+			let Some(last) = some.last().and_then(Event::position) else {
+				break;
+			};
+			at = last;
+			read.extend(some.iter().filter_map(|e| e.position().map(|p| p.lsn)));
+		}
+		assert_eq!(read, (1..=300).collect::<Vec<u64>>());
+		// Read again from the middle, where no read ended.
+		let again = log
+			.read_after(Position::new(120, 0), 3)
+			.await
+			.expect("read");
+		let lsns: Vec<u64> = again
+			.iter()
+			.filter_map(|e| e.position().map(|p| p.lsn))
+			.collect();
+		assert_eq!(lsns, [121, 122, 123]);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
 	#[tokio::test]
 	async fn the_local_log_never_passes_its_budget() {
 		let dir = std::env::temp_dir().join(format!("pheme-budget-{}", std::process::id()));
@@ -1769,6 +2262,27 @@ pub(crate) mod tests {
 			log.append(vec![change(9_999)]).await,
 			Err(LogError::Full(..))
 		));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A log whose segments are in object storage takes changes faster than the clock drops them: room is made as they come.
+	#[tokio::test]
+	async fn a_log_that_is_stored_never_refuses() {
+		let dir = std::env::temp_dir().join(format!("pheme-room-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(dir.join("log").join("p_1").join("home")).expect("a directory");
+		let budget = 200 * 1024;
+		let log = unshipped_log(budget, &dir);
+		for lsn in 1..5_000u64 {
+			log.append(vec![change(lsn)]).await.expect("there is room");
+			assert!(log.store.held() <= budget);
+			if lsn % 50 == 0 {
+				let _ = log.seal().await;
+				for s in log.inner.lock().await.local.values_mut() {
+					s.shipped = true;
+				}
+			}
+		}
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
@@ -1809,6 +2323,7 @@ pub(crate) mod tests {
 			unchanged: Vec::new(),
 			source: Source::Project,
 			marker: None,
+			more: false,
 		}
 	}
 

@@ -10,11 +10,15 @@ use serde_json::{Map, Value};
 
 use crate::config::Database;
 use crate::event::{Event, Op, Position, Source, lsn_text, now_micros, rfc3339_micros};
+use crate::limit::{self, Size};
 use crate::positions::{CopyTable, quote_ident, quote_literal};
 use crate::reader::connect;
 use crate::replication::Connection;
+use crate::turns::SMALL;
 
-pub const PAGE: usize = 1000;
+pub const PAGE: usize = 500;
+/// A page's rows together, by the size their values have in the table: the rows that fit, and always one.
+const PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// A copied row's event id: `<node>/copy/<snapshot lsn>/<seq>`, never a change's `<node>/<lsn>/<seq>`, though the
 /// first change after the snapshot may commit at its very LSN. The same page of one snapshot
@@ -35,12 +39,36 @@ struct Column {
 /// One node's copy, holding its snapshot open.
 pub struct NodeCopy {
 	pub node: String,
+	database: Database,
 	db: tokio_postgres::Client,
 	pub snapshot_lsn: u64,
 	/// Seq numbers of the `read` events, counting up across the node's copy.
 	seq: u32,
 	/// When its snapshot was taken.
 	pub taken: std::time::Instant,
+	/// The most one row may be (`limit`).
+	row_most: usize,
+}
+
+/// SQL for about how many bytes a row's values are, without reading the large ones: text and bytea by their
+/// stored length, anything else by what it takes in the table (more when it is compressed there).
+fn sizes(columns: &[Column]) -> String {
+	const BYTEA: u32 = 17;
+	const TEXT: u32 = 25;
+	const BPCHAR: u32 = 1042;
+	const VARCHAR: u32 = 1043;
+	let each: Vec<String> = columns
+		.iter()
+		.map(|c| {
+			let name = format!("t.{}", quote_ident(&c.name));
+			match c.type_oid {
+				TEXT | BPCHAR | VARCHAR => format!("coalesce(octet_length({name}), 0)::bigint"),
+				BYTEA => format!("2 * coalesce(octet_length({name}), 0)::bigint"),
+				_ => format!("4 * coalesce(pg_column_size({name}), 0)::bigint"),
+			}
+		})
+		.collect();
+	each.join(" + ")
 }
 
 /// The temporary slot's name for a connector.
@@ -56,6 +84,20 @@ fn copy_slot(connector: &str) -> String {
 			})
 			.collect::<String>()
 	)
+}
+
+/// A connection inside a transaction that reads an exported snapshot.
+async fn within(database: &Database, snapshot: &str) -> Result<tokio_postgres::Client, String> {
+	let db = connect(database, "snout-pheme-copy")
+		.await
+		.map_err(|e| e.to_string())?;
+	db.batch_execute(&format!(
+		"begin isolation level repeatable read read only; set transaction snapshot {}",
+		quote_literal(snapshot)
+	))
+	.await
+	.map_err(|e| e.to_string())?;
+	Ok(db)
 }
 
 impl NodeCopy {
@@ -90,23 +132,17 @@ impl NodeCopy {
 			.cloned()
 			.flatten()
 			.ok_or("no snapshot was exported")?;
-		let db = connect(database, "snout-pheme-copy")
-			.await
-			.map_err(|e| e.to_string())?;
-		db.batch_execute(&format!(
-			"begin isolation level repeatable read read only; set transaction snapshot {}",
-			quote_literal(&snapshot)
-		))
-		.await
-		.map_err(|e| e.to_string())?;
+		let db = within(database, &snapshot).await?;
 		// The transaction holds the snapshot now; the slot (and its connection) may go.
 		drop(repl);
 		Ok(NodeCopy {
 			node: node.to_string(),
+			database: database.clone(),
 			db,
 			snapshot_lsn: point,
 			seq: 0,
 			taken: std::time::Instant::now(),
+			row_most: limit::core_row_most(),
 		})
 	}
 
@@ -207,9 +243,13 @@ impl NodeCopy {
 			(names.join(", "), after)
 		};
 		let sql = format!(
-			"select t.ctid::text, {} from {table} t {after} order by {order} limit {PAGE}",
-			list.join(", ")
+			"select t.ctid::text, {} from {table} t {after} order by {order} limit (select greatest(1, count(*)) from \
+			 (select sum(w) over (rows unbounded preceding) as s from (select {} as w from {table} t {after} order by {order} limit {PAGE}) a) b \
+			 where s <= {PAGE_BYTES})",
+			list.join(", "),
+			sizes(&columns)
 		);
+		self.room_for(t, &table, &columns, &after, &order).await?;
 		let messages = self
 			.db
 			.simple_query(&sql)
@@ -223,6 +263,21 @@ impl NodeCopy {
 				continue;
 			};
 			let mut after = Map::new();
+			let mut size = Size::default();
+			for (i, c) in columns.iter().enumerate() {
+				let text = row.get(i + 1).unwrap_or_default();
+				size.add(c.type_oid, text.len() as u64);
+				size.add_values(c.type_oid, text);
+			}
+			if size.held > self.row_most as u64 {
+				let name = format!("{}.{}", t.schema, t.table);
+				return Err(limit::row_too_large(
+					&name,
+					size,
+					self.row_most as u64,
+					true,
+				));
+			}
 			for (i, c) in columns.iter().enumerate() {
 				let v = match row.get(i + 1) {
 					Some(text) => crate::values::json_value(c.type_oid, text),
@@ -262,10 +317,86 @@ impl NodeCopy {
 				unchanged: Vec::new(),
 				source: Source::Copy,
 				marker: None,
+				more: false,
 			});
 		}
-		let done = events.len() < PAGE;
-		Ok((events, if done { None } else { last }))
+		if events.iter().any(|e| e.weight() > SMALL)
+			&& let Err(e) = self.renew().await
+		{
+			tracing::warn!(node = %self.node, "a first copy goes on over its old connection: {e}");
+		}
+		// How many rows a page has says nothing of the end: the next one is empty.
+		Ok((events, last))
+	}
+
+	/// The same snapshot over a new connection. One keeps a buffer as large as the largest row it has read for as long as it
+	/// is open, and every connector that copies has one.
+	async fn renew(&mut self) -> Result<(), String> {
+		let messages = self
+			.db
+			.simple_query("select pg_export_snapshot()")
+			.await
+			.map_err(|e| e.to_string())?;
+		let snapshot = messages
+			.iter()
+			.find_map(|m| match m {
+				tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0),
+				_ => None,
+			})
+			.ok_or("no snapshot was exported")?;
+		// The old transaction holds the snapshot until the new one has it.
+		self.db = within(&self.database, snapshot).await?;
+		Ok(())
+	}
+
+	/// A page is one row when that row is large: it is measured before it is read, and one of more than `row_most` stops the
+	/// copy with its sentence, until it is smaller, gone, or its table is taken out.
+	async fn room_for(
+		&self,
+		t: &CopyTable,
+		table: &str,
+		columns: &[Column],
+		after: &str,
+		order: &str,
+	) -> Result<(), String> {
+		let about = format!(
+			"select {} from {table} t {after} order by {order} limit 1",
+			sizes(columns)
+		);
+		if self
+			.number(&about)
+			.await?
+			.is_none_or(|n| n <= self.row_most as u64)
+		{
+			return Ok(());
+		}
+		// The guess counts what is neither text nor bytea at four times what is stored. What it is as text:
+		let mut size = Size::default();
+		for c in columns {
+			let sql = format!(
+				"select octet_length(t.{}::text) from {table} t {after} order by {order} limit 1",
+				quote_ident(&c.name)
+			);
+			size.add(c.type_oid, self.number(&sql).await?.unwrap_or(0));
+		}
+		if size.held > self.row_most as u64 {
+			let name = format!("{}.{}", t.schema, t.table);
+			return Err(limit::row_too_large(
+				&name,
+				size,
+				self.row_most as u64,
+				true,
+			));
+		}
+		Ok(())
+	}
+
+	async fn number(&self, sql: &str) -> Result<Option<u64>, String> {
+		let messages = self.db.simple_query(sql).await.map_err(|e| e.to_string())?;
+		Ok(messages.iter().find_map(|m| match m {
+			tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0)?.parse().ok(),
+			_ => None,
+		}))
 	}
 
 	/// End the snapshot's transaction.

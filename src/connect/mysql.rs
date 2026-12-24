@@ -19,6 +19,9 @@
 //!   place in it as `seq`; node `src:<id>`. The position holds the tables' columns as they were there,
 //!   the server's uuid and the binlog file's time, so a source that stopped reads its backlog with the
 //!   columns it was written with, and another server's binlog is never read as this one's.
+//! - **A transaction too large to hold** (`HOLD_BYTES`, `HOLD_PART_BYTES`) goes on as it is read: to the core in parts, all at the place of
+//!   its first rows (`Part`), and a restart goes on after the last part stored; from a settings file into one open
+//!   transaction in the project (`Door::begin_large`).
 //! - **One connection to the core** (`source_link.rs`): when it breaks, everything after the place the
 //!   core saved is read and sent again; the core drops what it has.
 //!
@@ -51,6 +54,7 @@ use crate::connect::place::{PLACE_COPY_AGAIN, Target, dies_at};
 use crate::connect::settings::Private;
 use crate::connect::source_link::LinkError;
 use crate::event::{Event, Op, Position, Source, now_micros, rfc3339_micros};
+use crate::limit;
 
 const PAGE: usize = 1000;
 /// A quiet stretch of the binlog (no change to our tables) still moves the resume point this often,
@@ -66,6 +70,14 @@ const PUSH_BYTES: usize = 1024 * 1024;
 /// Small transactions that follow each other closely go to the project as one: up to this many changes, this long, or
 /// until the binlog is this quiet. Each stays whole and in order.
 const GATHER_EVENTS: usize = 1000;
+/// What is held in memory at most, of the stream and of the first copy, before it is sent on (`Event::weight`): one
+/// change larger than this goes alone. A transaction above it is written as it is read (`Door::begin_large`).
+const HOLD_BYTES: usize = 8 * 1024 * 1024;
+/// The same of one transaction on its way to the core, which takes it in calls of `PUSH_BYTES`: less, since the
+/// connectors share a container of 128 MB, and the next rows are already in memory when a part is sent.
+const HOLD_PART_BYTES: usize = 2 * 1024 * 1024;
+/// How long MySQL waits for the first copy to read on, while the project takes a page or is away.
+const COPY_WAITS_SECS: u64 = 900;
 const GATHER_FOR: Duration = Duration::from_millis(500);
 const GATHER_QUIET: Duration = Duration::from_millis(15);
 /// The tries of one first copy. Each has a byte of the binlog's own numbering (`copy_lsn`), and the
@@ -153,6 +165,24 @@ pub struct BinlogPosition {
 	/// The snapshot the tied tables were copied from. What the binlog says of them up to here is in it already.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub tied_from: Option<u64>,
+	/// How often the large transaction after this place was begun (`Door::begin_large` counts it).
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub begun: u32,
+	/// How much of the transaction after this place the stored log has already.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub part: Option<Part>,
+}
+
+/// A transaction too large to hold goes to the core as it is read, its end not known yet: its changes are at the place
+/// of its first rows, after everything before it and before its own end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+	/// The place its changes have.
+	lsn: u64,
+	/// The next change's number in it.
+	seq: u32,
+	/// Its rows events read, of every table: how a restart, which reads it from its beginning, knows what to pass over.
+	rows_events: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -667,6 +697,7 @@ fn passed_over(_name: &str, _row: u64) -> bool {
 /// Committed transactions on their way to the project, in order, and the place after the last of them.
 struct Waiting {
 	events: Vec<Event>,
+	bytes: usize,
 	to: Option<(BinlogPosition, u64)>,
 	since: Instant,
 }
@@ -675,10 +706,73 @@ impl Default for Waiting {
 	fn default() -> Waiting {
 		Waiting {
 			events: Vec::new(),
+			bytes: 0,
 			to: None,
 			since: Instant::now(),
 		}
 	}
+}
+
+/// A compressed transaction that is too large to unpack, and where it begins.
+struct TooLarge {
+	file: String,
+	pos: u64,
+	unpacked: u64,
+}
+
+/// What a compressed transaction may take unpacked: a quarter of this program's memory, or 1 GB where it has no limit.
+fn unpacks_most() -> u64 {
+	const MOST: u64 = 1 << 30;
+	std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+		.ok()
+		.and_then(|s| s.trim().parse::<u64>().ok())
+		.map_or(MOST, |limit| (limit / 4).min(MOST))
+}
+
+/// What one row may take in the binlog: a sixth of the memory, since it is held as it came, as read and as sent on, and by
+/// the destinations beside this source. A larger one would end this program each time it is read.
+fn row_most(unpacks: u64) -> u64 {
+	if unpacks >= 1 << 30 {
+		u64::MAX
+	} else {
+		unpacks * 2 / 3
+	}
+}
+
+/// The first such transaction soon after `start`. Looked for as each reading begins: one met further on ends this program
+/// when its memory does, and is found here by the next start. MySQL that does not answer this is read as before.
+async fn compressed_ahead(conn: &mut Conn, start: &BinlogPosition, most: u64) -> Option<TooLarge> {
+	let sql = format!(
+		"show binlog events in '{}' from {} limit 5000",
+		start.file.replace('\'', "''"),
+		start.pos
+	);
+	let rows: Vec<Row> = conn.query(sql).await.ok()?;
+	rows.iter().find_map(|row| {
+		let (pos, kind, info): (u64, String, String) = (
+			row.get_opt(1)?.ok()?,
+			row.get_opt(2)?.ok()?,
+			row.get_opt(5)?.ok()?,
+		);
+		if kind != "Transaction_payload" {
+			return None;
+		}
+		let unpacked = unpacked_size(&info)?;
+		(unpacked > most).then(|| TooLarge {
+			file: start.file.clone(),
+			pos,
+			unpacked,
+		})
+	})
+}
+
+/// `compression='ZSTD', decompressed_size=3185 bytes`
+fn unpacked_size(info: &str) -> Option<u64> {
+	let (_, size) = info.split_once("decompressed_size=")?;
+	size.split(|c: char| !c.is_ascii_digit())
+		.next()?
+		.parse()
+		.ok()
 }
 
 /// A page of the first copy, held until the next one is read.
@@ -1160,8 +1254,10 @@ impl MySqlSource {
 			lock.query_drop(format!("lock tables {}", reads.join(", ")))
 				.await?;
 		}
-		copy.query_drop("set session time_zone = '+00:00', session sql_mode = ''")
-			.await?;
+		copy.query_drop(format!(
+			"set session time_zone = '+00:00', session sql_mode = '', session net_write_timeout = {COPY_WAITS_SECS}"
+		))
+		.await?;
 		// Under the lock no table changes: these are the snapshot's columns and the position's.
 		let known = unfinished.as_ref().map(|p| p.tables.clone());
 		let tables = self
@@ -1255,6 +1351,8 @@ impl MySqlSource {
 				keys: foreign.keys.clone(),
 				tied: foreign.tied.clone(),
 				tied_from,
+				begun: 0,
+				part: None,
 			},
 		};
 		if at.copy_try > COPY_TRIES {
@@ -1342,69 +1440,84 @@ impl MySqlSource {
 			let mut sent: u64 = 0;
 			let mut skipped = false;
 			loop {
-				let rows: Vec<Row> = match &last {
-					None => copy.exec(format!("{from} {order}"), ()).await?,
+				// Read row by row, and sent on whenever enough is held: rows may be of any size.
+				let mut rows = match &last {
+					None => copy.exec_iter(format!("{from} {order}"), ()).await?,
 					Some(key) => {
 						let (after, values) = after_key(table, key);
-						copy.exec(format!("{from} where {after} {order}"), values)
+						copy.exec_iter(format!("{from} where {after} {order}"), values)
 							.await?
 					}
 				};
-				let count = rows.len();
-				let mut page = Vec::with_capacity(count);
-				for row in rows {
-					let mut values = row.unwrap();
-					last = Some(values.split_off(table.columns.len()));
-					if !skipped && passed_over(name, sent) {
-						skipped = true;
-						continue;
-					}
-					let full = self.table_row(name, table, values, &mut nulled)?;
-					let mut e = self.event(name, Op::Read, table, None, Some(full));
-					stamp(&mut e, &self.node, Position::new(lsn, seq), &commit_time);
-					seq = seq.checked_add(1).ok_or_else(|| {
-						Stop::Stopped("the tables have more than 4 billion rows".to_string())
-					})?;
-					sent += 1;
-					page.push(e);
-				}
-				if !page.is_empty() {
-					rows_done += page.len() as u64;
-					let copied = last
-						.as_ref()
-						.filter(|_| keeps)
-						.and_then(|key| key.iter().map(KeyPart::of).collect::<Option<Vec<_>>>())
-						.map(|key| Copied {
-							table: name.clone(),
-							key,
-							rows: rows_done,
-						});
-					let next = Page {
-						events: page,
-						copied,
-						nulled: nulled.clone(),
-					};
-					if let Some(page) = held.replace(next) {
-						if keeps {
-							at.copied = page.copied;
-							at.nulled = page.nulled;
+				let mut count = 0;
+				loop {
+					let mut page = Vec::new();
+					let mut bytes = 0;
+					let mut ended = false;
+					while bytes < HOLD_BYTES {
+						let Some(row) = rows.next().await? else {
+							ended = true;
+							break;
+						};
+						count += 1;
+						let mut values = row.unwrap();
+						last = Some(values.split_off(table.columns.len()));
+						if !skipped && passed_over(name, sent) {
+							skipped = true;
+							continue;
 						}
-						self.push_copied(link, (&at, lsn), (&at, lsn), page.events)
-							.await?;
-						dies_at("page");
-						if at
-							.copied
+						let full = self.table_row(name, table, values, &mut nulled)?;
+						let mut e = self.event(name, Op::Read, table, None, Some(full));
+						stamp(&mut e, &self.node, Position::new(lsn, seq), &commit_time);
+						seq = seq.checked_add(1).ok_or_else(|| {
+							Stop::Stopped("the tables have more than 4 billion rows".to_string())
+						})?;
+						sent += 1;
+						bytes += e.weight();
+						page.push(e);
+					}
+					if !page.is_empty() {
+						rows_done += page.len() as u64;
+						let copied = last
 							.as_ref()
-							.is_some_and(|c| !foreign.tied.contains(&c.table))
-						{
-							dies_at(if from_row.is_some() {
-								"resumed"
-							} else {
-								"free page"
+							.filter(|_| keeps)
+							.and_then(|key| key.iter().map(KeyPart::of).collect::<Option<Vec<_>>>())
+							.map(|key| Copied {
+								table: name.clone(),
+								key,
+								rows: rows_done,
 							});
+						let next = Page {
+							events: page,
+							copied,
+							nulled: nulled.clone(),
+						};
+						if let Some(page) = held.replace(next) {
+							if keeps {
+								at.copied = page.copied;
+								at.nulled = page.nulled;
+							}
+							self.push_copied(link, (&at, lsn), (&at, lsn), page.events)
+								.await?;
+							dies_at("page");
+							if at
+								.copied
+								.as_ref()
+								.is_some_and(|c| !foreign.tied.contains(&c.table))
+							{
+								dies_at(if from_row.is_some() {
+									"resumed"
+								} else {
+									"free page"
+								});
+							}
 						}
 					}
+					if ended {
+						break;
+					}
 				}
+				drop(rows);
 				if count < PAGE {
 					break;
 				}
@@ -1465,7 +1578,12 @@ impl MySqlSource {
 			Link::Core(_) => None,
 		};
 		let after = serde_json::to_value(to.0).map_err(|e| Stop::Retry(e.to_string()))?;
-		let mut why = match self.push(link, from, to, events.clone()).await {
+		let body = SourceEvents {
+			position: after.clone(),
+			lsn: format!("{:016X}", to.1),
+			events,
+		};
+		let mut why = match self.told(link, &body).await {
 			Err(Stop::Retry(why)) if before.is_some() => why,
 			ended => return ended,
 		};
@@ -1500,7 +1618,7 @@ impl MySqlSource {
 				next.follows(broken);
 			}
 			*link = next;
-			match self.push(link, from, to, events.clone()).await {
+			match self.told(link, &body).await {
 				Err(Stop::Retry(e)) => why = e,
 				ended => {
 					self.live().await;
@@ -1544,6 +1662,15 @@ impl MySqlSource {
 		let request = BinlogStreamRequest::new(self.settings.server_id)
 			.with_filename(start.file.as_bytes())
 			.with_pos(start.pos);
+		// The library unpacks a compressed transaction whole before it is seen here.
+		let unpacks = unpacks_most();
+		// On our servers the core and the other connectors hold it too: their limit is this one's.
+		let row_most = if link.in_pieces() {
+			row_most(unpacks).min(limit::connectors_row_most() as u64)
+		} else {
+			row_most(unpacks)
+		};
+		let mut too_large = compressed_ahead(&mut conn, &start, unpacks).await;
 		let mut stream = conn.get_binlog_stream(request).await?;
 		// The highest place sent (a copy's rows are a little past its position).
 		let mut above = begins_at(&start, saved_lsn);
@@ -1551,18 +1678,30 @@ impl MySqlSource {
 			copy_try: 0,
 			copying: false,
 			server: self.server.clone(),
+			begun: 0,
 			..start
 		};
 		let mut sent_lsn = above;
 		let mut here = sent.clone();
 		let mut first_file = true;
+		// Where the next event begins.
+		let mut read_to = 0;
 		let mut sent_at = Instant::now();
 		let mut asked_at = Instant::now();
 		let mut heard_at = Instant::now();
 		let mut noted_at = Instant::now();
 		let mut pending: Vec<Event> = Vec::new();
+		let mut pending_bytes = 0;
+		// Of the transaction whose first changes are in the project already, uncommitted: what it changed first.
+		let mut large: Option<String> = None;
 		// The zero dates read as NULL in `pending`; the place counts them when it moves past them.
 		let mut nulled = Counts::new();
+		// Of the transaction being read: its rows events so far, the place of the first, when it was committed as far as is
+		// known before its end, and whether it is the one `here.part` is of.
+		let mut rows_events: u64 = 0;
+		let mut first_rows: Option<u64> = None;
+		let mut committed_at: Option<i64> = None;
+		let mut in_part = false;
 		// Inside a transaction, no statement ends at a place to go on from.
 		let mut open = false;
 		let mut xa = false;
@@ -1583,6 +1722,17 @@ impl MySqlSource {
 				noted_at = Instant::now();
 			}
 			// Transactions already here go together, where the place is kept with the rows: the first quiet moment sends them.
+			if too_large
+				.as_ref()
+				.is_some_and(|l| l.file == here.file && l.pos <= read_to)
+				&& let Some(l) = too_large.take()
+			{
+				return Err(Stop::Stopped(format!(
+					"the next transaction in the binlog is compressed and takes {} MB unpacked, all at once, and this program may use {} MB for that. Give it more memory and start it again. Set binlog_transaction_compression to OFF in MySQL, so that the next large one is written in parts",
+					l.unpacked >> 20,
+					unpacks >> 20
+				)));
+			}
 			let quiet = if waiting.to.is_some() {
 				GATHER_QUIET
 			} else {
@@ -1592,16 +1742,11 @@ impl MySqlSource {
 			if waiting.to.is_some()
 				&& (next.is_err()
 					|| waiting.events.len() >= GATHER_EVENTS
+					|| waiting.bytes >= HOLD_BYTES
 					|| waiting.since.elapsed() >= GATHER_FOR)
-				&& let Some((to, lsn)) = waiting.to.take()
 			{
-				let events = std::mem::take(&mut waiting.events);
-				dies_at("change");
-				self.push(link, (&sent, sent_lsn), (&to, lsn), events)
+				self.send_waiting(link, waiting, &mut sent, &mut sent_lsn)
 					.await?;
-				dies_at("changed");
-				sent = to;
-				sent_lsn = lsn;
 				sent_at = Instant::now();
 				asked_at = Instant::now();
 			}
@@ -1619,10 +1764,18 @@ impl MySqlSource {
 			};
 			let event = event?;
 			let header = event.header();
+			if header.log_pos() > 0 {
+				read_to = u64::from(header.log_pos());
+			}
 			if let Err(unknown) = header.event_type() {
 				check_unknown(unknown.0, header.flags_raw())?;
 				// MariaDB begins a transaction with its GTID alone.
-				open |= unknown.0 == 162;
+				if unknown.0 == 162 {
+					open = true;
+					rows_events = 0;
+					first_rows = None;
+					committed_at = None;
+				}
 				continue;
 			}
 			let data = event
@@ -1633,6 +1786,8 @@ impl MySqlSource {
 				Some(EventData::RotateEvent(rotate)) => {
 					let name = rotate.name().into_owned();
 					if name != here.file {
+						read_to = 0;
+						here.pos = rotate.position();
 						here.file = name;
 						here.file_time = None;
 					}
@@ -1699,6 +1854,16 @@ impl MySqlSource {
 					xa = false;
 					open = false;
 				}
+				Some(EventData::GtidEvent(gtid)) => {
+					committed_at = i64::try_from(gtid.immediate_commit_timestamp())
+						.ok()
+						.filter(|t| *t > 0);
+				}
+				Some(EventData::AnonymousGtidEvent(gtid)) => {
+					committed_at = i64::try_from(gtid.0.immediate_commit_timestamp())
+						.ok()
+						.filter(|t| *t > 0);
+				}
 				Some(EventData::XidEvent(_)) => commit = true,
 				Some(EventData::QueryEvent(query)) => {
 					let statement = mysql_statement::read(
@@ -1709,21 +1874,33 @@ impl MySqlSource {
 					);
 					match statement {
 						Statement::Begin => {
+							if large.is_some() {
+								return Err(Stop::Retry(
+									"a transaction in the binlog has no end".to_string(),
+								));
+							}
 							pending.clear();
+							pending_bytes = 0;
 							nulled.clear();
+							rows_events = 0;
+							first_rows = None;
 							open = true;
 							xa = false;
 						}
 						Statement::Commit => commit = true,
 						Statement::Rollback => {
-							if !pending.is_empty() {
+							if let Some(table) =
+								large.as_ref().or(pending.first().map(|e| &e.table))
+							{
 								return Err(Stop::Stopped(format!(
 									"a transaction with changes to {} was rolled back in the binlog (it mixes InnoDB with a table that cannot roll back). {COPY_AGAIN}",
-									pending[0].table
+									table
 								)));
 							}
 						}
 						Statement::XaStart => {
+							rows_events = 0;
+							first_rows = None;
 							open = true;
 							xa = true;
 						}
@@ -1785,6 +1962,24 @@ impl MySqlSource {
 					}
 				}
 				Some(EventData::RowsEvent(rows)) => {
+					let at = match first_rows {
+						Some(at) => at,
+						None => {
+							let at = place_of(&here, payload_end.unwrap_or(header.log_pos()))?;
+							in_part = here.part.as_ref().is_some_and(|p| p.lsn == at);
+							*first_rows.insert(at)
+						}
+					};
+					if in_part
+						&& here
+							.part
+							.as_ref()
+							.is_some_and(|p| rows_events < p.rows_events)
+					{
+						rows_events += 1;
+						continue;
+					}
+					rows_events += 1;
 					let Some(tme) = stream.get_tme(rows.table_id()) else {
 						// The dummy that only ends a statement has no rows.
 						if rows.rows_data().is_empty() {
@@ -1807,6 +2002,53 @@ impl MySqlSource {
 						return Err(Stop::Stopped(format!(
 							"{name} was changed in an XA transaction: MySQL writes its rows to the binlog before it is committed, so Pheme cannot tell whether they happened. {COPY_AGAIN}"
 						)));
+					}
+					let size = u64::from(header.event_size());
+					if size > row_most {
+						return Err(Stop::Stopped(limit::row_too_large(
+							&name,
+							limit::Size {
+								owners: size,
+								held: size,
+							},
+							row_most,
+							link.in_pieces(),
+						)));
+					}
+					if pending_bytes >= HOLD_PART_BYTES && link.in_pieces() {
+						// Before the rows that follow them, which are of a listed table, so that the transaction's last part always
+						// has changes: the place after it is saved with those, and its end is told by them.
+						let mut events = std::mem::take(&mut pending);
+						if let Some(last) = events.last_mut() {
+							last.more = true;
+						}
+						pending_bytes = 0;
+						let time = rfc3339_micros(
+							committed_at
+								.unwrap_or_else(|| i64::from(header.timestamp()) * 1_000_000),
+						);
+						let next = number(&mut events, &self.node, at, here.part.as_ref(), &time);
+						for (column, n) in std::mem::take(&mut nulled) {
+							*here.nulled.entry(column).or_default() += n;
+						}
+						if large.is_none() {
+							tracing::info!(connector = %self.id, "a transaction too large to hold: stored as it is read");
+							large = events.first().map(|e| e.table.clone());
+						}
+						here.part = Some(Part {
+							lsn: at,
+							seq: next,
+							// Without this one.
+							rows_events: rows_events - 1,
+						});
+						in_part = true;
+						self.push(link, (&sent, sent_lsn), (&here, above), events)
+							.await?;
+						dies_at("large part");
+						sent = here.clone();
+						sent_lsn = above;
+						sent_at = Instant::now();
+						asked_at = Instant::now();
 					}
 					let table = here_table(&here, &name)?;
 					check_table_map(&name, table, tme).map_err(Stop::Stopped)?;
@@ -1833,7 +2075,9 @@ impl MySqlSource {
 						if unchecked {
 							left_behind(&here.keys, &name, before.as_ref(), after.as_ref())?;
 						}
-						pending.push(self.event(&name, op, table, before, after));
+						let event = self.event(&name, op, table, before, after);
+						pending_bytes += event.weight();
+						pending.push(event);
 					}
 					let place = place_of(&here, payload_end.unwrap_or(header.log_pos()))?;
 					if let Some(ahead) = here
@@ -1844,29 +2088,79 @@ impl MySqlSource {
 					{
 						ahead.read = Some(ahead.until);
 					}
+					if pending_bytes >= HOLD_BYTES && !link.in_pieces() {
+						if large.is_none() && waiting.to.is_some() {
+							// What was committed before it goes before it.
+							self.send_waiting(link, waiting, &mut sent, &mut sent_lsn)
+								.await?;
+						}
+						if let Link::Place(door) = &mut *link {
+							if large.is_none() {
+								let begun = door.begin_large().await.map_err(LinkError::from)?;
+								tracing::info!(connector = %self.id, begun, "a transaction too large to hold: written as it is read");
+								large = Some(name.clone());
+							}
+							door.more(&pending).await.map_err(LinkError::from)?;
+							dies_at("large part");
+						}
+						pending.clear();
+						pending_bytes = 0;
+					}
 				}
 				_ => {}
 			}
 			if commit {
 				open = false;
 				here.pos = u64::from(payload_end.take().unwrap_or(header.log_pos()));
-				let commit_time = rfc3339_micros(i64::from(header.timestamp()) * 1_000_000);
 				let lsn = here.numbered()?;
 				if lsn <= above {
 					return Err(Stop::Stopped(went_back(&here, lsn, above)));
 				}
+				// The rest of a transaction stored in parts is at the place its parts have.
+				let part = here.part.take();
+				if part.is_some() && !std::mem::take(&mut in_part) {
+					return Err(Stop::Stopped(format!(
+						"the transaction this source had stored a part of is not in the binlog any more. {COPY_AGAIN}"
+					)));
+				}
+				let at = part.as_ref().map_or(lsn, |p| p.lsn);
+				let began_at = committed_at.take().filter(|_| part.is_some());
+				rows_events = 0;
+				first_rows = None;
 				let mut events = std::mem::take(&mut pending);
+				let bytes = std::mem::take(&mut pending_bytes);
 				for (column, n) in std::mem::take(&mut nulled) {
 					*here.nulled.entry(column).or_default() += n;
 				}
-				for (seq, e) in events.iter_mut().enumerate() {
-					stamp(e, &self.node, Position::new(lsn, seq as u32), &commit_time);
-				}
-				if !link.in_pieces() && !events.is_empty() {
+				let time = began_at.unwrap_or_else(|| i64::from(header.timestamp()) * 1_000_000);
+				number(
+					&mut events,
+					&self.node,
+					at,
+					part.as_ref(),
+					&rfc3339_micros(time),
+				);
+				if large.take().is_some()
+					&& let Link::Place(door) = &mut *link
+				{
+					let body = SourceEvents {
+						position: serde_json::to_value(&here)
+							.map_err(|e| Stop::Retry(e.to_string()))?,
+						lsn: format!("{lsn:016X}"),
+						events,
+					};
+					door.end(&body).await.map_err(LinkError::from)?;
+					self.live().await;
+					sent = here.clone();
+					sent_lsn = lsn;
+					sent_at = Instant::now();
+					asked_at = Instant::now();
+				} else if !link.in_pieces() && !events.is_empty() {
 					if waiting.to.is_none() {
 						waiting.since = Instant::now();
 					}
 					waiting.events.append(&mut events);
+					waiting.bytes += bytes;
 					waiting.to = Some((here.clone(), lsn));
 				} else if waiting.to.is_none()
 					&& (!events.is_empty() || sent_at.elapsed() >= POSITION_EVERY)
@@ -1881,6 +2175,28 @@ impl MySqlSource {
 				above = lsn;
 			}
 		}
+	}
+
+	/// The committed transactions held back, to the project, and the place after them.
+	async fn send_waiting(
+		&self,
+		link: &mut Link,
+		waiting: &mut Waiting,
+		sent: &mut BinlogPosition,
+		sent_lsn: &mut u64,
+	) -> Result<(), Stop> {
+		let Some((to, lsn)) = waiting.to.take() else {
+			return Ok(());
+		};
+		waiting.bytes = 0;
+		let events = std::mem::take(&mut waiting.events);
+		dies_at("change");
+		self.push(link, (&*sent, *sent_lsn), (&to, lsn), events)
+			.await?;
+		dies_at("changed");
+		*sent = to;
+		*sent_lsn = lsn;
+		Ok(())
 	}
 
 	/// An event without its place (`stamp` gives it one).
@@ -1906,6 +2222,13 @@ impl MySqlSource {
 				)
 			})
 			.collect();
+		// The target is written by key: of what the row was, only the key it had is asked for (`statements_of`).
+		let before = before.map(|mut row| {
+			if matches!(self.home, Home::Place(_)) {
+				row.retain(|column, _| key.contains_key(column));
+			}
+			row
+		});
 		Event {
 			id: String::new(),
 			node: self.node.clone(),
@@ -1922,6 +2245,7 @@ impl MySqlSource {
 			unchanged: Vec::new(),
 			source: Source::Outside,
 			marker: None,
+			more: false,
 		}
 	}
 
@@ -1939,8 +2263,13 @@ impl MySqlSource {
 		let mut pieces: Vec<Vec<Event>> = vec![Vec::new()];
 		let mut bytes = 0;
 		for e in events {
-			let size = serde_json::to_vec(&e).map_or(0, |v| v.len());
+			let size = crate::event::json_len(&e).unwrap_or(0);
 			if in_pieces && bytes > 0 && bytes + size > PUSH_BYTES {
+				if let Some(last) = pieces.last_mut().and_then(|p| p.last_mut())
+					&& last.with(&e)
+				{
+					last.more = true;
+				}
 				pieces.push(Vec::new());
 				bytes = 0;
 			}
@@ -2308,6 +2637,22 @@ fn stamp(e: &mut Event, node: &str, position: Position, commit_time: &str) {
 	e.commit_time = commit_time.to_string();
 }
 
+/// Give a transaction's next changes their places, after those of it that are stored; the number of the one after them.
+fn number(
+	events: &mut [Event],
+	node: &str,
+	lsn: u64,
+	stored: Option<&Part>,
+	commit_time: &str,
+) -> u32 {
+	let mut seq = stored.map_or(0, |p| p.seq);
+	for e in events {
+		stamp(e, node, Position::new(lsn, seq), commit_time);
+		seq += 1;
+	}
+	seq
+}
+
 /// What the status says of the zero dates read as NULL, the columns with the most first; none, nothing.
 fn nulled_said(nulled: &Counts) -> Option<String> {
 	const SHOWN: usize = 5;
@@ -2403,6 +2748,13 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn a_compressed_transactions_size_is_read() {
+		let info = "compression='ZSTD', decompressed_size=3185 bytes";
+		assert_eq!(super::unpacked_size(info), Some(3185));
+		assert_eq!(super::unpacked_size("COMMIT"), None);
+	}
+
+	#[test]
 	fn position_as_lsn() {
 		let p = BinlogPosition {
 			file: "mysql-bin.000123".into(),
@@ -2468,6 +2820,7 @@ mod tests {
 			unchanged: Vec::new(),
 			source: Source::Outside,
 			marker: None,
+			more: false,
 		};
 		stamp(
 			&mut e,
@@ -2966,6 +3319,55 @@ mod tests {
 		assert_eq!(
 			resume(copying, more).map(|p| p.tables["added"].clone()),
 			Ok(now)
+		);
+	}
+
+	/// A transaction in parts: each part's changes follow the last one's, at the one place, and that place survives the
+	/// saved form.
+	#[test]
+	fn the_parts_of_a_transaction_are_numbered_on() {
+		let one = || {
+			let mut e: Event = serde_json::from_value(serde_json::json!({
+				"id": "", "node": "src:c", "lsn": "", "seq": 0, "commit_time": "", "schema": "app", "table": "t",
+				"op": "insert", "key": {"id": 1}, "source": "outside"
+			}))
+			.unwrap();
+			e.after = Some(e.key.clone());
+			e
+		};
+		let time = "2026-12-24T00:00:00.000000Z";
+		let mut first = vec![one(), one()];
+		let next = number(&mut first, "src:c", 500, None, time);
+		let here = BinlogPosition {
+			file: "b.000001".into(),
+			pos: 400,
+			part: Some(Part {
+				lsn: 500,
+				seq: next,
+				rows_events: 7,
+			}),
+			..BinlogPosition::default()
+		};
+		let saved: BinlogPosition =
+			serde_json::from_value(serde_json::to_value(&here).unwrap()).unwrap();
+		assert_eq!(saved, here);
+		let mut rest = vec![one()];
+		assert_eq!(
+			number(&mut rest, "src:c", 500, saved.part.as_ref(), time),
+			3
+		);
+		let places: Vec<Position> = first
+			.iter()
+			.chain(&rest)
+			.filter_map(Event::position)
+			.collect();
+		assert_eq!(
+			places,
+			[
+				Position::new(500, 0),
+				Position::new(500, 1),
+				Position::new(500, 2)
+			]
 		);
 	}
 

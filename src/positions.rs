@@ -34,12 +34,29 @@ create table if not exists snout_pheme.node_read (
 create table if not exists snout_pheme.log_floor (
 	pipeline text not null, node text not null, lsn pg_lsn not null, seq int not null,
 	primary key (pipeline, node));
+create table if not exists snout_pheme.core (
+	one boolean primary key default true check (one), id text not null, since timestamptz not null default now());
 create table if not exists snout_pheme.copy_count (
 	connector text not null, table_name text not null, added int not null default 0, remade int not null default 0,
 	primary key (connector, table_name));
 ";
 
 pub type DbResult<T> = Result<T, tokio_postgres::Error>;
+
+/// The core that ran last, by the name it keeps on its own disk.
+pub async fn last_core(db: &Client) -> DbResult<Option<String>> {
+	let row = db.query_opt("select id from snout_pheme.core", &[]).await?;
+	Ok(row.map(|r| r.get(0)))
+}
+
+pub async fn this_core(db: &Client, id: &str) -> DbResult<()> {
+	db.execute(
+		"insert into snout_pheme.core (id) values ($1) on conflict (one) do update set id = excluded.id, since = now()",
+		&[&id],
+	)
+	.await
+	.map(|_| ())
+}
 
 /// Make the tables.
 pub async fn migrate(db: &Client) -> DbResult<()> {
