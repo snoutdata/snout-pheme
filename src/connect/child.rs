@@ -1,0 +1,75 @@
+//! One connector's child process (`snout-pheme-connect --child <id>`): reads its spec and its own API
+//! token from STDIN (one JSON line, the only place its secret ever comes from), then runs its kind for
+//! good.
+
+use std::io::BufRead;
+
+use serde::{Deserialize, Serialize};
+
+use crate::api_types::{ChildState, ConnectorSpec, Role};
+use crate::connect::api::CoreClient;
+use crate::connect::cluster::Cluster;
+use crate::connect::deliver::{self, Delivery, Destination, report};
+use crate::connect::home::Home;
+use crate::connect::mysql::MySqlSource;
+use crate::connect::rabbitmq::RabbitMq;
+use crate::connect::sqs::Sqs;
+use crate::connect::webhook::Webhook;
+
+/// What the supervisor hands one child: its spec, secret included, and its own token for the core's API.
+#[derive(Serialize, Deserialize)]
+pub struct Handed {
+	pub token: String,
+	pub spec: ConnectorSpec,
+}
+
+pub async fn run(expected_id: Option<&str>) -> Result<(), String> {
+	let mut line = String::new();
+	// One line, written and closed by the supervisor before anything else happens: read it plainly.
+	std::io::stdin()
+		.lock()
+		.read_line(&mut line)
+		.map_err(|e| format!("reading the spec from STDIN: {e}"))?;
+	let Handed { token, spec } = serde_json::from_str(line.trim())
+		.map_err(|e| format!("the spec on STDIN does not parse: {e}"))?;
+	drop(line);
+	if let Some(id) = expected_id
+		&& id != spec.id
+	{
+		return Err(format!("started as {id}, given the spec of {}", spec.id));
+	}
+	let core = CoreClient::new(token)?;
+	tracing::info!(connector = %spec.id, kind = %spec.kind, "running");
+	let result = match (spec.role, spec.kind.as_str()) {
+		(Role::Source, "mysql") => match MySqlSource::new(&spec, Home::Core(core.clone())) {
+			Ok(source) => {
+				source.run().await;
+				Ok(())
+			}
+			Err(e) => Err(e),
+		},
+		(Role::Destination, "webhook") => destination(&core, &spec, Webhook::new(&spec)).await,
+		(Role::Destination, "sqs") => destination(&core, &spec, Sqs::new(&spec)).await,
+		(Role::Destination, "rabbitmq") => destination(&core, &spec, RabbitMq::new(&spec)).await,
+		(Role::Destination, "cluster") => destination(&core, &spec, Cluster::new(&spec)).await,
+		(role, kind) => Err(format!("no connector of kind {kind} as a {role:?}")),
+	};
+	// A setting that cannot work waits for a person: stopped, said once, and no restart loop.
+	if let Err(e) = result {
+		tracing::error!(connector = %spec.id, error = %e, "stopped");
+		report(&core, &spec.id, ChildState::Stopped, Some(e), 0).await;
+		std::future::pending::<()>().await;
+	}
+	Ok(())
+}
+
+async fn destination<D: Destination>(
+	core: &CoreClient,
+	spec: &ConnectorSpec,
+	made: Result<D, String>,
+) -> Result<(), String> {
+	let mut destination = made?;
+	let delivery = Delivery::new(&spec.id, spec.delivery.as_ref());
+	deliver::run(core, &delivery, &mut destination).await;
+	Ok(())
+}

@@ -1,0 +1,48 @@
+# What a dependency may be. Run it with `bash scripts/dev.sh cargo deny check`.
+
+[graph]
+all-features = true
+
+# Every licence here is compatible with shipping the stack under Apache-2.0. A copyleft
+# licence (GPL, AGPL, LGPL, MPL, SSPL) or a source-available one (BSL, Elastic) fails the
+# check: a dependency must never dictate the stack's own licence.
+[licenses]
+allow = [
+	"MIT",
+	"MIT-0",
+	# Zero-clause BSD: public-domain equivalent (quoted_printable, the mail encoder).
+	"0BSD",
+	"Apache-2.0",
+	"Apache-2.0 WITH LLVM-exception",
+	"BSD-2-Clause",
+	"BSD-3-Clause",
+	"ISC",
+	"Zlib",
+	"Unicode-3.0",
+	"CDLA-Permissive-2.0",
+	"PostgreSQL",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+# webpki 0.22 (through mysql_async, Pheme's MySQL source) states no license in its manifest; its LICENSE is
+# ISC, which cargo-deny reads at 0.85. Pinned to that file: a different text fails again.
+[[licenses.clarify]]
+crate = "webpki"
+expression = "ISC"
+license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
+
+# Known vulnerabilities and unmaintained crates, from the RustSec database.
+[advisories]
+unmaintained = "workspace"
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+# Crates come from crates.io and nowhere else. A git dependency is a decision, made here.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

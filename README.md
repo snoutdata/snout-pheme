@@ -1,2 +1,204 @@
 # snout-pheme
-snout-pheme: carries every row change out of a Postgres database, in order, to the places that need to know.
+
+Pheme carries every row change out of a Postgres database, in order, to the places that need to know.
+It reads the database's own change log, writes each change to a stored log in object storage, and
+delivers from there to a webhook, an Amazon SQS queue, a RabbitMQ broker or another Postgres
+database. It can also read an outside MySQL database and bring its changes in.
+
+Pheme is the Greek goddess of news and rumour.
+
+- [How it works](#how-it-works)
+- [What it promises, and what it does not](#what-it-promises-and-what-it-does-not)
+- [An event](#an-event)
+- [Running it](#running-it)
+- [The connectors](#the-connectors)
+- [snout-pheme-agent](#snout-pheme-agent)
+- [Building it](#building-it)
+- [Threat model](#threat-model)
+
+## How it works
+
+    Postgres  ->  core  ->  stored log (local disk, then object storage)  ->  connectors  ->  destinations
+
+- **The core** (`snout-pheme`) reads each database server through a logical replication slot. It tells
+  Postgres that a change was received only once that change is in object storage, about a second later.
+- **The stored log** keeps changes for a number of days you choose. A destination that was away goes on
+  from where it stopped, and a slow destination does not make Postgres keep more of its own log.
+- **The connectors** (`snout-pheme-connect`) are one process per destination. Each has only its own
+  secret and its own token.
+- **The first copy.** A new destination first gets every row its tables hold, then the changes from that
+  exact point on. You can also start from now, without the copy.
+
+On a database spread over several servers by [Lepis](https://github.com/snoutdata/snout-lepis), the core
+reads every server and follows rows as they move between them.
+
+## What it promises, and what it does not
+
+It promises:
+
+- **No change is lost** while the stored log still has it. When Pheme cannot be sure, it stops and says
+  why. It never goes on past a gap.
+- **The changes of one row arrive in order.**
+- **Values arrive as Postgres wrote them.** Numbers keep every digit.
+
+It does not promise:
+
+- **Exactly once.** A change may come again after a restart. Every event has an `id`, the same each time,
+  so a receiver can tell.
+- **One order for everything.** Changes of different rows may arrive in another order, and there is no
+  order between rows on different servers.
+- **To wait forever.** A destination away for longer than the kept days needs a new first copy, and its
+  status says `gap`.
+- **Table definitions.** Pheme sends rows. It does not create or alter tables at the destination.
+
+If object storage is down, the core fills its local disk up to the limit you set, then stops reading.
+Postgres then keeps its own log until storage is back, so watch the free space on the database's disk.
+
+## An event
+
+    {
+      "id": "home/00000000016B3748/0",
+      "node": "home", "lsn": "0/16B3748", "seq": 0, "xid": 761,
+      "commit_time": "2026-01-15T09:30:00.123456Z",
+      "schema": "public", "table": "orders", "op": "update",
+      "key": { "id": 42 },
+      "before": null,
+      "after": { "id": 42, "status": "paid" },
+      "source": "project"
+    }
+
+- `op` is `insert`, `update`, `delete`, `truncate`, `read` (a row of a first copy) or `copy_start` (a
+  first copy of this table begins, so clear what you hold of it).
+- `before` holds what Postgres sends of the old row, which depends on the table's `REPLICA IDENTITY`.
+- `unchanged`, when present, names large columns that did not change and that Postgres did not send. Keep
+  the values you have.
+
+## Running it
+
+You need Postgres 17 or newer with `wal_level = logical`, and a bucket in S3 or in storage that speaks
+its API. The integration tests run on Postgres 19.
+
+**1. Prepare the database**, as a superuser:
+
+    create role snout_pheme with login replication password '<a long password>';
+    create schema snout_pheme authorization snout_pheme;
+    create publication snout_pheme for table public.orders, public.customers;
+    grant usage on schema public to snout_pheme;
+    grant select on public.orders, public.customers to snout_pheme;
+
+The publication must be called `snout_pheme` and hold the same tables as the configuration below. A table
+without a primary key needs `REPLICA IDENTITY FULL`.
+
+**2. Start the core.** Its settings are environment variables:
+
+| Variable | What it is |
+|---|---|
+| `PHEME_PROJECT_REF` | A name for this database |
+| `PHEME_DATABASE_URL` | `postgres://snout_pheme:<password>@<host>:5432/<database>`. **Secret** |
+| `PHEME_CONFIG` | What to stream and to whom, as JSON (below) |
+| `PHEME_API_PORT` | The port of the core's API, on 127.0.0.1 only |
+| `PHEME_API_TOKEN` | At least 32 characters. **Secret** |
+| `PHEME_S3_BUCKET`, `PHEME_S3_REGION`, `PHEME_S3_PREFIX` | Where the stored log goes |
+| `PHEME_S3_ENDPOINT` | Optional: storage other than Amazon S3 |
+| `PHEME_AWS_CREDENTIALS_FILE` | The storage keys' file. Default `/run/pheme/aws.json` |
+| `PHEME_DATA_DIR` | The local log. Default `/var/lib/pheme` |
+| `PHEME_LOCAL_BYTES` | The most the local log may take. Default 2 GiB |
+| `PHEME_COPY_SNAPSHOT_SECS` | Optional: the longest a first copy holds one snapshot |
+| `PHEME_LOG` | Optional: the log filter, such as `info` |
+
+The storage keys are a JSON file, read again before they expire. The image runs as user 1000, which has to be
+able to read it. `sessionToken` and `expiresAt` are for temporary keys and may be left out:
+
+    { "accessKeyId": "...", "secretAccessKey": "...", "sessionToken": "...", "expiresAt": "..." }
+
+`PHEME_CONFIG` for two tables and one webhook:
+
+    { "pipelines": [ {
+        "id": "p1",
+        "source": { "kind": "project", "tables": ["public.orders", "public.customers"] },
+        "retention_days": 7,
+        "connectors": [ { "id": "hook", "kind": "webhook", "max_batch": 50, "copy": "initial" } ]
+    } ] }
+
+`copy` is `initial` (every row first) or `none` (from now).
+
+**3. Start the connectors.** It is the same image with `PHEME_PROCESS=connect`. They reach the core on
+127.0.0.1, so both must share a network namespace (one pod, or `--network container:<the core>`). They take
+the same `PHEME_API_PORT` and `PHEME_API_TOKEN`, and `PHEME_CONNECTORS`, which holds the secrets:
+
+    [ {
+        "id": "hook", "kind": "webhook", "role": "destination", "pipeline": "p1",
+        "settings": { "url": "https://example.com/changes" },
+        "secret": { "signing_secret": "<a long secret>" },
+        "delivery": { "id": "hook", "kind": "webhook", "max_batch": 50, "copy": "initial" }
+    } ]
+
+**4. Look at the status:** `GET /v1/status` on the API port with `Authorization: Bearer <PHEME_API_TOKEN>`.
+It says how far behind each server and each destination is, and why one is waiting.
+
+## The connectors
+
+| Kind | `settings` | `secret` |
+|---|---|---|
+| `webhook` | `url`, `lanes`, `timeout_ms`, `headers_public` | `signing_secret`, `headers` |
+| `sqs` | `queue_url`, `region`, `role_arn`, `external_id`, `fifo` | none: it assumes the role |
+| `rabbitmq` | `url_public`, `exchange`, `routing_key` | `username` and `password`, or `uri` |
+| `cluster` (a Postgres database) | `target_url_public`, `schema_map` | `username`, `password` |
+| `mysql` (a source) | `host`, `port`, `database`, `tables`, `server_id`, `tls`, `zero_dates` | `username`, `password` |
+
+- **A webhook** gets `POST {"events": [...]}` with the header `Pheme-Signature: t=<unix time>,v1=<signature>`.
+  The signature is the hex HMAC-SHA256 of `<t>.<body>` with the signing secret. Any answer outside 200 to
+  299 is a refusal, and the call is made again.
+- **SQS** signs with the keys in `PHEME_AWS_CREDENTIALS_FILE`, given to the connectors too, and assumes the
+  role with its external id.
+- **MySQL** must write its binlog as rows (`binlog_format = ROW`, `binlog_row_image = FULL`). Each table
+  needs a primary key, or a unique key whose columns are all NOT NULL. A change that Pheme cannot carry
+  safely stops the source with a sentence that says why.
+- **A destination that refuses** is tried again after 1 second, then 2, up to every 60 seconds.
+  `set_aside_after` puts a change that is refused again and again to one side, so the rest can go on.
+- **Only public addresses.** A connector refuses private, loopback and link local addresses, and a release
+  build has no setting for that.
+
+## snout-pheme-agent
+
+`snout-pheme-agent` is for a MySQL the internet cannot reach. It runs in the same network as the MySQL,
+copies the tables you name into a SnoutData project, and follows their changes. It only makes outgoing
+connections, listens on nothing and keeps nothing on disk. Its place is saved in the project, in the same
+transaction as the rows.
+
+[Copy a private MySQL into your project](./AGENT-GUIDE.md) is the guide: what MySQL and the project need, the
+settings file, how to start it and how to see how it goes.
+
+## Building it
+
+The images and `scripts/dev.sh` need Docker and nothing else.
+
+    docker build -t snout-pheme -f Containerfile .                    # the core and the connectors
+    docker build -t snout-pheme-agent -f Containerfile.agent .        # the agent
+    bash scripts/dev.sh cargo test                                    # the unit tests
+
+With Rust on your machine and Docker for the databases:
+
+    bash scripts/it-place.sh     # the agent's saved place, against a real Postgres
+    bash scripts/it-agent.sh     # the agent from MySQL to Postgres, every change compared
+
+This repository is a copy of the folder where SnoutData develops Pheme. The core's own integration tests
+are not in it, because they read their settings from SnoutData Cloud's code.
+
+## Threat model
+
+- **What it holds.** The core has the database login and the storage keys. Each connector has only its own
+  secret. Secrets are not written to the stored log or to the program's logs.
+- **The stored log holds your rows** as they are. Protect the bucket as you protect the database.
+- **The core's API** listens on 127.0.0.1 only. Every route checks a token, and a connector's token opens
+  only its own routes.
+- **The connection to the database is not encrypted** by Pheme. Run the core beside the database or on a
+  private network.
+- **Destinations** are checked at each connection: the name is resolved, every address must be public, and
+  the connection goes to the address that was checked. Redirects are not followed.
+
+Report vulnerabilities as [SECURITY.md](./SECURITY.md) says.
+
+## License
+
+Apache 2.0 ([LICENSE](./LICENSE)).

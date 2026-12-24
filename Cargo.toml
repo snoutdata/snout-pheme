@@ -1,0 +1,100 @@
+[package]
+name = "snout-pheme"
+description = "snout-pheme: carries every row change out of a project's databases into a stored log of its own, and from there to the destinations its connectors know."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/snoutdata/snout-pheme"
+rust-version = "1.98.1"
+publish = false
+
+[lib]
+name = "pheme"
+path = "src/lib.rs"
+
+# The core: reads the nodes, keeps the stored log, serves the connectors.
+[[bin]]
+name = "snout-pheme"
+path = "src/bin/pheme.rs"
+
+# The connectors: a supervisor and one child process per connector.
+[[bin]]
+name = "snout-pheme-connect"
+path = "src/bin/connect.rs"
+
+# The program for a customer's own network: a MySQL there, copied into a project.
+[[bin]]
+name = "snout-pheme-agent"
+path = "src/bin/agent.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs", "io-util", "process"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+
+# Postgres: the nodes (positions, the first copy, the catalog) and the replication stream
+# (replication.rs, the codec tokio-postgres uses), as snout-realtime.
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+postgres-protocol = "0.6"
+fallible-iterator = "0.2"
+bytes = "1"
+
+# SigV4 (sigv4.rs) for S3, SQS and STS; the webhook's signature; the segments' checksums.
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+crc32c = "0.6"
+base64 = "0.22"
+getrandom = "0.4"
+
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip and arbitrary_precision: a float8 or a JSON number comes out with the digits Postgres
+# wrote, through the stored log and the connector.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "arbitrary_precision"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json", "ansi"] }
+
+# The connectors (src/connect/): RabbitMQ (AMQP 0-9-1 with publisher confirms) and MySQL (the
+# first copy and the binlog in row form).
+lapin = { version = "2", default-features = false, features = ["rustls"] }
+mysql_async = { version = "0.35", default-features = false, features = ["minimal", "rustls-tls", "binlog"] }
+# The cluster destination's connection through the router, over TLS when its URL asks
+# (`sslmode`), with the same rustls (ring) every other component uses.
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+tempfile = "3"
+
+
+# Written out from the stack's workspace, which this crate is published from.
+[lints.rust]
+# X13: no `unsafe` outside the pgrx boundary. The three extensions under ext/ opt out in
+# their own Cargo.toml when pgrx arrives, and nowhere else may.
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# For iterating on a build host: release speed without fat LTO's link time. Numbers that are
+# reported (sizes, the bench) come from `release`, never from this.
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
+
+# Its own workspace: this repository is not part of any other.
+[workspace]

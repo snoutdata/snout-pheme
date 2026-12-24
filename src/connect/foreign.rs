@@ -1,0 +1,303 @@
+//! Foreign keys that change rows by themselves (`ON DELETE CASCADE`, `SET NULL`, and on update), for
+//! `snout-pheme-agent`. MySQL writes the parent's change to its binlog and not the children's, so the target
+//! has to make the same change by itself: it must have the same key with the same rules. What does not match is
+//! refused before a row is copied, with the statement that would make it match.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::connect::quote_ident;
+
+/// What a parent's change does to its children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rule {
+	/// `RESTRICT` or `NO ACTION`: nothing.
+	Stay,
+	Cascade,
+	SetNull,
+	Other,
+}
+
+impl Rule {
+	/// MySQL's word for it, or the letter of Postgres's catalog.
+	pub fn of(word: &str) -> Rule {
+		match word {
+			"RESTRICT" | "NO ACTION" | "a" | "r" => Rule::Stay,
+			"CASCADE" | "c" => Rule::Cascade,
+			"SET NULL" | "n" => Rule::SetNull,
+			_ => Rule::Other,
+		}
+	}
+
+	fn sql(self) -> &'static str {
+		match self {
+			Rule::Stay => "no action",
+			Rule::Cascade => "cascade",
+			Rule::SetNull => "set null",
+			Rule::Other => "set default",
+		}
+	}
+}
+
+/// One key, its tables by the source's names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKey {
+	pub name: String,
+	pub child: String,
+	pub parent: String,
+	/// The child's column and the parent's, each pair.
+	pub columns: BTreeSet<(String, String)>,
+	pub on_delete: Rule,
+	pub on_update: Rule,
+}
+
+impl ForeignKey {
+	pub fn acts(&self) -> bool {
+		self.on_delete != Rule::Stay || self.on_update != Rule::Stay
+	}
+
+	/// By what it does, whatever its name.
+	pub fn same(&self, other: &ForeignKey) -> bool {
+		self.child == other.child
+			&& self.parent == other.parent
+			&& self.columns == other.columns
+			&& self.on_delete == other.on_delete
+			&& self.on_update == other.on_update
+	}
+
+	/// The statement that makes it, in the target's schema.
+	fn sql(&self, schema: &str) -> String {
+		let list = |of: fn(&(String, String)) -> &String| {
+			let names: Vec<String> = self.columns.iter().map(|c| quote_ident(of(c))).collect();
+			names.join(", ")
+		};
+		let schema = quote_ident(schema);
+		format!(
+			"alter table {schema}.{} add foreign key ({}) references {schema}.{} ({}) on delete {} on update {}",
+			quote_ident(&self.child),
+			list(|c| &c.0),
+			quote_ident(&self.parent),
+			list(|c| &c.1),
+			self.on_delete.sql(),
+			self.on_update.sql()
+		)
+	}
+}
+
+/// The same keys, in any order.
+pub fn same_keys(a: &[ForeignKey], b: &[ForeignKey]) -> bool {
+	let within = |a: &[ForeignKey], b: &[ForeignKey]| a.iter().all(|x| b.iter().any(|y| x.same(y)));
+	a.len() == b.len() && within(a, b) && within(b, a)
+}
+
+/// What the copy has to know of the keys between its tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Foreign {
+	/// The source's keys that change rows by themselves.
+	pub keys: Vec<ForeignKey>,
+	/// The tables the project's keys tie to each other, each after the ones it points to. They are right only
+	/// together, as of one moment: they are copied from one snapshot, or again.
+	pub tied: Vec<String>,
+}
+
+/// The source's keys against the target's, or why this copy cannot be right. `copying`: rows are still to be copied.
+pub fn check(
+	tables: &[String],
+	source: &[ForeignKey],
+	target: &[ForeignKey],
+	schema: &str,
+	copying: bool,
+) -> Result<Foreign, String> {
+	let copied = |t: &String| tables.contains(t);
+	let acting: Vec<&ForeignKey> = source.iter().filter(|k| k.acts()).collect();
+	for key in &acting {
+		let ForeignKey {
+			name,
+			child,
+			parent,
+			..
+		} = key;
+		let why =
+			"MySQL changes its rows with their parent's and does not write that to the binlog";
+		if !copied(parent) {
+			return Err(format!(
+				"{child} has the foreign key {name} to {parent}: {why}, so {parent} has to be copied too. Add {parent} to the tables, or take {child} out, and start this program again"
+			));
+		}
+		if child == parent {
+			return Err(format!(
+				"{child} has the foreign key {name} to itself: {why}, and this program cannot copy such a table yet. Take {child} out, and start this program again"
+			));
+		}
+		if !target.iter().any(|t| t.same(key)) {
+			return Err(format!(
+				"{child} has the foreign key {name} to {parent}: {why}. The project's tables need the same key, to make the same changes by themselves. Start this program again once this has run in the project: {}",
+				key.sql(schema)
+			));
+		}
+	}
+	// One the source has not would change rows the source kept.
+	if let Some(key) = target
+		.iter()
+		.filter(|k| k.acts() && copied(&k.child) && copied(&k.parent))
+		.find(|k| !acting.iter().any(|s| s.same(k)))
+	{
+		return Err(format!(
+			"in the project, {} has the foreign key {} to {} (on delete {}, on update {}), which MySQL's table has not: it would change rows that MySQL keeps. Make the two the same, and start this program again",
+			key.child,
+			key.name,
+			key.parent,
+			key.on_delete.sql(),
+			key.on_update.sql()
+		));
+	}
+	let between: Vec<&ForeignKey> = target
+		.iter()
+		.filter(|k| copied(&k.child) && copied(&k.parent))
+		.collect();
+	if let Some(own) = between.iter().find(|k| k.child == k.parent)
+		&& copying
+	{
+		return Err(format!(
+			"in the project, {} has the foreign key {} to itself, so its rows cannot be copied in the order of their key. Drop it there, start this program again, and add it once the first copy is done",
+			own.child, own.name
+		));
+	}
+	let ties: Vec<String> = tables
+		.iter()
+		.filter(|t| {
+			between
+				.iter()
+				.any(|k| k.child != k.parent && (k.child == **t || k.parent == **t))
+		})
+		.cloned()
+		.collect();
+	let tied = match parents_first(&ties, &between) {
+		Some(order) => order,
+		None if copying => {
+			return Err(
+				"the foreign keys between the project's tables go round in a circle, so no table can be copied before the ones it points to. Drop one that changes no rows there, start this program again, and add it once the first copy is done; or take one of the tables out"
+					.to_string(),
+			);
+		}
+		None => ties,
+	};
+	Ok(Foreign {
+		keys: acting.into_iter().cloned().collect(),
+		tied,
+	})
+}
+
+/// The tables by name, but each after its parents; `None` for a circle.
+fn parents_first(tables: &[String], keys: &[&ForeignKey]) -> Option<Vec<String>> {
+	let mut waits: BTreeMap<&String, BTreeSet<&String>> =
+		tables.iter().map(|t| (t, BTreeSet::new())).collect();
+	for key in keys.iter().filter(|k| k.child != k.parent) {
+		waits.get_mut(&key.child)?.insert(&key.parent);
+	}
+	let mut order: Vec<String> = Vec::new();
+	while !waits.is_empty() {
+		let next = *waits
+			.iter()
+			.find(|(_, parents)| parents.iter().all(|p| order.contains(p)))?
+			.0;
+		waits.remove(next);
+		order.push(next.clone());
+	}
+	Some(order)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn key(child: &str, parent: &str, on_delete: &str, on_update: &str) -> ForeignKey {
+		ForeignKey {
+			name: format!("{child}_fk"),
+			child: child.into(),
+			parent: parent.into(),
+			columns: BTreeSet::from([("p".to_string(), "id".to_string())]),
+			on_delete: Rule::of(on_delete),
+			on_update: Rule::of(on_update),
+		}
+	}
+
+	fn names(list: &[&str]) -> Vec<String> {
+		list.iter().map(|t| t.to_string()).collect()
+	}
+
+	#[test]
+	fn the_same_key_on_both_sides() {
+		let tables = names(&["a_child", "b_parent", "c"]);
+		let source = [key("a_child", "b_parent", "CASCADE", "RESTRICT")];
+		let known = check(
+			&tables,
+			&source,
+			&[key("a_child", "b_parent", "c", "a")],
+			"public",
+			true,
+		)
+		.unwrap();
+		assert_eq!(known.tied, names(&["b_parent", "a_child"]));
+		assert!(same_keys(&known.keys, &source));
+		// None there, or with another rule: refused, with the statement that makes it.
+		for target in [vec![], vec![key("a_child", "b_parent", "n", "a")]] {
+			let why = check(&tables, &source, &target, "public", true).unwrap_err();
+			assert!(
+				why.ends_with(
+					r#"alter table "public"."a_child" add foreign key ("p") references "public"."b_parent" ("id") on delete cascade on update no action"#
+				),
+				"{why}"
+			);
+		}
+	}
+
+	#[test]
+	fn what_cannot_be_right_is_refused() {
+		let refused = |tables: &[&str], source: &[ForeignKey], target: &[ForeignKey]| {
+			check(&names(tables), source, target, "public", true).unwrap_err()
+		};
+		let child = key("child", "parent", "SET NULL", "CASCADE");
+		assert!(
+			refused(&["child"], std::slice::from_ref(&child), &[])
+				.contains("parent has to be copied too")
+		);
+		let own = key("t", "t", "CASCADE", "RESTRICT");
+		assert!(
+			refused(
+				&["t"],
+				std::slice::from_ref(&own),
+				std::slice::from_ref(&own)
+			)
+			.contains("to itself")
+		);
+		// The target's alone.
+		let alone = refused(
+			&["child", "parent"],
+			&[],
+			&[key("child", "parent", "c", "a")],
+		);
+		assert!(alone.contains("would change rows that MySQL keeps"));
+		let round = [
+			key("a", "b", "CASCADE", "RESTRICT"),
+			key("b", "a", "CASCADE", "RESTRICT"),
+		];
+		assert!(refused(&["a", "b"], &round, &round).contains("in a circle"));
+	}
+
+	#[test]
+	fn keys_that_do_nothing_tie_only_in_the_project() {
+		let tables = names(&["a", "b", "c"]);
+		let plain = [key("a", "b", "RESTRICT", "NO ACTION")];
+		let there = check(&tables, &plain, &[], "public", true).unwrap();
+		assert_eq!(there, Foreign::default());
+		let here = check(&tables, &[], &plain, "public", true).unwrap();
+		assert!(here.keys.is_empty());
+		assert_eq!(here.tied, names(&["b", "a"]));
+		// To itself: in the way of the copy only.
+		let own = [key("a", "a", "a", "a")];
+		assert!(check(&tables, &own, &own, "public", true).is_err());
+		assert!(check(&tables, &own, &own, "public", false).is_ok());
+	}
+}

@@ -1,0 +1,511 @@
+#!/usr/bin/env bash
+# snout-pheme-agent end to end on this machine: MySQL 8.0 with a certificate from an authority made here, Postgres 19
+# as the project, the program as a debug build. Triggers in MySQL journal every change, triggers in Postgres every
+# change that arrives, and the two journals are compared, change by change, with the final rows.
+#   bash scripts/it-agent.sh [tls changes second gone resume lost far cascade owned refused points]
+# AGENT_ROUTER=<a snout-lepis image>: the program reaches Postgres through that router over TLS, its certificate checked, as it
+# does a project; a router restarts in the middle too.
+# Containers pheme-agent-<pid>-*, removed after. Without a router the program's Postgres connection has no TLS (a debug build's switch).
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; stack="$(cd "$here/.." && pwd)"
+steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points); [ $# -gt 0 ] || [ -z "${AGENT_ROUTER:-}" ] || steps+=(door)
+run="pheme-agent-$$"; work="$(mktemp -d "${TMPDIR:-/tmp}/pheme-agent.XXXXXX")"; agent=; first=; far=
+export PHEME_TEST_PRIVATE_DESTINATIONS=1
+cleanup() {
+	for p in $agent $first $far; do kill -9 "$p" 2>/dev/null || true; done
+	docker rm -fv "$run-lepis" "$run-pg" "$run-my" >/dev/null 2>&1 || true
+	echo "its files: $work"
+}
+trap cleanup EXIT
+fail() { echo "FAIL: $*" >&2; for l in "$work"/*.log; do echo "--- $l"; tail -6 "$l"; done >&2 || true; exit 1; }
+my() { docker exec -i -e MYSQL_PWD=pw "$run-my" mysql -h127.0.0.1 -uroot --default-character-set=utf8mb4 -N -r shop "$@"; }
+pg() { docker exec -i "$run-pg" psql -qtAX -v ON_ERROR_STOP=1 -U postgres "$@"; }
+port() { docker port "$1" "$2" | sed 's/.*://' | head -1; }
+# Where the program finds the project: Postgres itself, or the router before it.
+door() {
+	pg_port="$(port "$run-pg" "$([ -n "${AGENT_ROUTER:-}" ] && echo 6432 || echo 5432)/tcp")"
+	[ -n "${AGENT_ROUTER:-}" ] || return 0
+	docker rm -f "$run-lepis" >/dev/null 2>&1 || true
+	docker run -d --name "$run-lepis" --network "container:$run-pg" -v "$work/tls:/tls:ro" \
+		-e "LEPIS_TLS_CERT=/tls/${1:-router}.pem" -e "LEPIS_TLS_KEY=/tls/${2:-router.key}.pem" -e LEPIS_PORT=6432 -e LEPIS_HOME=127.0.0.1:5432 -e LEPIS_HOME_SSLMODE=disable \
+		-e LEPIS_SERVICE_USER=postgres -e LEPIS_SERVICE_PASSWORD=pw "$AGENT_ROUTER" >/dev/null
+	for _ in $(seq 60); do docker exec -e PGPASSWORD=pw "$run-pg" psql -h 127.0.0.1 -p 6432 -U postgres -c 'select 1' >/dev/null 2>&1 && return 0; sleep 0.5; done
+	docker logs "$run-lepis" 2>&1 | tail -5; fail "the router did not start"
+}
+pg_ready() { for _ in $(seq 60); do docker exec "$run-pg" pg_isready -q -h 127.0.0.1 -U postgres && return 0; sleep 0.5; done; fail "Postgres did not start"; }
+
+(cd "$stack" && cargo build -q -p snout-pheme --bin snout-pheme-agent)
+bin="${CARGO_TARGET_DIR:-$stack/target}/debug/snout-pheme-agent"
+
+mkdir "$work/tls"
+(
+	cd "$work/tls"
+	for ca in ca other; do
+		openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=it $ca" -keyout $ca.key -out $ca.pem 2>/dev/null
+	done
+	openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout key.pem -out cert.csr 2>/dev/null
+	printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n' >ext
+	openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out cert.pem 2>/dev/null
+	openssl req -newkey rsa:2048 -nodes -subj /CN=router -keyout router.key.pem -out router.csr 2>/dev/null
+	printf 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n' >ext
+	openssl x509 -req -in router.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out router.pem 2>/dev/null
+	chmod 644 ./*.pem
+)
+chmod 755 "$work" "$work/tls"
+if [ -n "${AGENT_ROUTER:-}" ]; then export PHEME_TEST_TARGET_CA="$work/tls/ca.pem"; else export PHEME_TEST_NO_TLS=1; fi
+docker run -d --name "$run-pg" -p 127.0.0.1::5432 -p 127.0.0.1::6432 -e POSTGRES_PASSWORD=pw postgres:19 -c wal_level=logical -c max_prepared_transactions=64 >/dev/null
+docker run -d --name "$run-my" -p 127.0.0.1::3306 -v "$work/tls:/tls:ro" -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=shop mysql:8.0 \
+	--ssl-ca=/tls/ca.pem --ssl-cert=/tls/cert.pem --ssl-key=/tls/key.pem >/dev/null
+pg_ready
+for _ in $(seq 120); do my -e 'select 1' >/dev/null 2>&1 && break; sleep 1; done
+door; my_port="$(port "$run-my" 3306/tcp)"
+echo phemepw >"$work/my.pw"; echo copypw >"$work/pg.pw"
+my <<'SQL'
+create user pheme identified by 'phemepw' require ssl;
+grant select, lock tables on shop.* to pheme;
+grant reload, replication slave, replication client on *.* to pheme;
+create table orders (id bigint primary key, n int not null, note varchar(60));
+create table journal (at bigint auto_increment primary key, j json);
+delimiter //
+create trigger ji after insert on orders for each row insert into journal (j) values (json_array('put', new.id, new.n, new.note))//
+create trigger ju after update on orders for each row begin
+	if new.id <> old.id then insert into journal (j) values (json_array('del', old.id, null, null)); end if;
+	insert into journal (j) values (json_array('put', new.id, new.n, new.note)); end//
+create trigger jd after delete on orders for each row insert into journal (j) values (json_array('del', old.id, null, null))//
+create procedure writes(in rounds int) begin
+	declare i int default 0; declare k bigint; declare what double;
+	declare continue handler for sqlexception begin rollback; end;
+	while i < rounds do
+		set i = i + 1, k = 1 + floor(rand() * 200), what = rand();
+		start transaction;
+		if what < 0.3 then insert ignore into orders values (k, 0, uuid()), (k + 200, 0, 'pair');
+		elseif what < 0.7 then update orders set n = n + 1, note = uuid() where id in (k, k + 200);
+		elseif what < 0.8 then update ignore orders set id = k + 1000 + i * 10 where id = k;
+		else delete from orders where id in (k, k + 200); end if;
+		commit; do sleep(0.004);
+	end while; end//
+SQL
+# The program's login: no more than the design says it needs.
+pg <<'SQL'
+create role copy login password 'copypw';
+create table orders (id bigint primary key, n int not null, note text);
+create table arrived (at bigint generated always as identity, j jsonb);
+create function journal() returns trigger language plpgsql security definer as $$ begin
+	insert into arrived (j) values (case tg_op when 'DELETE' then jsonb_build_array('del', old.id, null, null)
+		else jsonb_build_array('put', new.id, new.n, new.note) end);
+	return null; end $$;
+create trigger j after insert or update or delete on orders for each row execute function journal();
+grant select, insert, update, delete, truncate on orders to copy;
+create schema pheme_agent; grant usage, create on schema pheme_agent to copy;
+SQL
+# settings <name> <host> <ca, or empty> <table,table>
+settings() {
+	python3 - "$work" "$my_port" "$pg_port" "$@" <<'PY'
+import json, sys
+work, my, pg, name, host, ca, table = sys.argv[1:]
+m = {"host": host, "port": int(my), "database": "shop", "tables": table.split(","), "server_id": 88001 + sum(map(ord, name)),
+	"username": "pheme", "password_file": work + "/my.pw"}
+if ca:
+	m["ca_file"] = ca
+p = {"url": f"postgres://127.0.0.1:{pg}/postgres", "username": "copy", "password_file": work + "/pg.pw", "schema_map": {"shop": "public"}}
+json.dump({"name": name, "mysql": m, "project": p}, open(f"{work}/{name}.json", "w"))
+PY
+}
+# A step back of the place is never right: the first one in any log ends the run.
+net() { ! grep -l 'the source went back' "$work"/*.log 2>/dev/null || fail "a source went back"; }
+start() { "$bin" "$work/$1.json" 2>>"$work/$1.log" & agent=$!; }
+stop() { kill -9 "$agent" 2>/dev/null || true; wait "$agent" 2>/dev/null || true; agent=; net; }
+says() { for _ in $(seq 60); do grep -q "$2" "$work/$1.log" && return 0; net; sleep 0.5; done; fail "$1 did not say: $2"; }
+# What a minute of silence does: the place of a killed program may be taken.
+free() { pg -c "update pheme_agent.place set held_until = now() where source = '$1'" >/dev/null; }
+pair() {
+	my -e "create table $1 (id int primary key); insert into $1 values (1)"
+	pg -c "create table $1 (id int primary key); grant select, insert, update, delete, truncate on $1 to copy"
+}
+ca="$work/tls/ca.pem"
+grants() { for t in "$@"; do pg -c "grant select, insert, update, delete, truncate on $t to copy"; done; }
+# Whether these tables end up the same on both sides.
+same() {
+	local t bad
+	for _ in $(seq 40); do
+		bad=
+		for t in "$@"; do
+			my -e "select * from $t" | tr '\t' '|' | sort >"$work/$t.my"; pg -P null=NULL -c "select * from $t" | sort >"$work/$t.pg"
+			cmp -s "$work/$t.my" "$work/$t.pg" || bad="$bad $t"
+		done
+		net
+		[ -n "$bad" ] || return 0
+		sleep 0.5
+	done
+	for t in $bad; do diff "$work/$t.my" "$work/$t.pg" | head -5; done
+	fail "not the same on both sides:$bad"
+}
+# A parent <name>p and its child <name>c, on delete cascade, on both sides: 5,000 and 40,000 rows in MySQL.
+family() {
+	my -e "set cte_max_recursion_depth = 100000; create table $1p (id int primary key, n int); create table $1c (id int primary key, p int, foreign key (p) references $1p (id) on delete cascade);
+		insert into $1p with recursive g(i) as (select 1 union all select i + 1 from g where i < 5000) select i, 0 from g;
+		insert into $1c with recursive g(i) as (select 1 union all select i + 1 from g where i < 40000) select i, 1 + i % 5000 from g"
+	pg -c "create table $1p (id int primary key, n int); create table $1c (id int primary key, p int references $1p (id) on delete cascade)"
+	grants "$1p" "$1c"
+}
+count() { pg -c "select count(*) from $1"; }
+# Run until it kills itself at a point (a debug build's switch).
+dies() {
+	PHEME_TEST_DIE="$1" start "$2"
+	if [ -n "${3:-}" ]; then says "$2" 'first copy done'; my -e "$3"; fi
+	for _ in $(seq 120); do kill -0 "$agent" 2>/dev/null || break; sleep 0.25; done
+	stop; grep -q "killed at: $1" "$work/$2.log" || fail "$2 did not get to $1"; free "$2"
+}
+# Run until rows are there and the copy is not done, then kill.
+midway() {
+	start "$1"
+	for _ in $(seq 200); do [ "$(pg -c "select position ? 'copied' from pheme_agent.place where source = '$1'")" = t ] && break; sleep 0.05; done
+	stop; free "$1"; ! grep -q 'first copy done' "$work/$1.log" || fail "$1 was not killed midway"
+}
+
+for s in "${steps[@]}"; do
+	echo "== $s"
+	case "$s" in
+	tls)
+		pair t1
+		settings noca localhost "" t1
+		settings otherca localhost "$work/tls/other.pem" t1
+		settings wrongname 127.0.0.1 "$ca" t1
+		settings right localhost "$ca" t1
+		start noca; says noca 'UnknownIssuer'; stop
+		start otherca; says otherca 'UnknownIssuer\|BadSignature'; stop
+		start wrongname; says wrongname 'not valid for name'; stop
+		[ "$(pg -c 'select count(*) from t1')" = 0 ] || fail "a row was copied without a verified certificate"
+		start right; says right 'first copy done'; stop
+		[ "$(pg -c 'select count(*) from t1')" = 1 ] || fail "with the right authority the row did not arrive"
+		echo "refused: no authority given, another authority, another name. Accepted: the right one"
+		;;
+	changes)
+		my -e "insert into orders with recursive g(i) as (select 5001 union all select i + 1 from g where i < 5900) select i, 0, 'old' from g; truncate journal"
+		settings main localhost "$ca" orders
+		start main; says main 'first copy done'
+		pg -c "truncate arrived"
+		writers=()
+		for _ in 1 2 3; do my -e "call writes(2500)" & writers+=($!); done
+		kills=0 cuts=0 end=$((SECONDS + 32))
+		while [ $SECONDS -lt $end ]; do
+			sleep "0.$((RANDOM % 9))"
+			if [ $((RANDOM % 2)) = 0 ]; then
+				stop; kills=$((kills + 1)); free main; start main; sleep 1
+			else
+				cuts=$((cuts + $(pg -c "select count(pg_terminate_backend(pid)) from pg_stat_activity where usename = 'copy'")))
+			fi
+		done
+		if [ -n "${AGENT_ROUTER:-}" ]; then echo "the router restarts"; docker restart -t 1 "$run-lepis" >/dev/null; sleep 6; fi
+		echo "the project's server restarts"
+		docker restart -t 1 "$run-pg" >/dev/null; pg_ready
+		stop; door; settings main localhost "$ca" orders; free main; start main
+		wait "${writers[@]}"
+		ok=
+		for _ in $(seq 40); do
+			my -e "select j from journal order by at" >"$work/made"
+			pg -c "select j from arrived order by at" >"$work/came"
+			my -e "select json_array(id, n, note) from orders order by id" >"$work/rows.my"
+			pg -c "select jsonb_build_array(id, n, note) from orders order by id" >"$work/rows.pg"
+			python3 - "$work" >"$work/check" <<'PY' && ok=1 && break
+import json, sys
+from collections import defaultdict
+load = lambda n: [json.loads(l) for l in open(f"{sys.argv[1]}/{n}") if l.strip()]
+made, came, a, b = load("made"), load("came"), load("rows.my"), load("rows.pg")
+def by_row(js):
+	d = defaultdict(list)
+	for j in js:
+		d[j[1]].append(j)
+	return d
+m, c = by_row(made), by_row(came)
+bad = [k for k in m.keys() | c.keys() if m[k] != c[k]]
+print(f"changes made {len(made)}, arrived {len(came)}, rows whose changes differ {len(bad)}; final rows {len(a)} and {len(b)}, equal: {a == b}")
+for k in bad[:3]:
+	print(k, m[k][-4:], c[k][-4:])
+sys.exit(bool(bad) or a != b or not made)
+PY
+			sleep 1
+		done
+		cat "$work/check"
+		echo "the program was killed $kills times, its connection cut $cuts times"
+		[ -n "$ok" ] || fail "not every change arrived exactly once and in order"
+		stop
+		;;
+	second)
+		pair t2
+		settings two localhost "$ca" t2; cp "$work/two.json" "$work/again.json"
+		start two; first=$agent; says two 'first copy done'
+		held() { pg -c "select holder, position is not null from pheme_agent.place where source = 'two'"; }
+		before="$(held)"
+		start again; says again 'another program is copying'
+		my -e "insert into t2 values (2)"; sleep 8
+		[ "$(held)" = "$before" ] || fail "the second program took the place"
+		[ "$(pg -c 'select count(*) from t2')" = 2 ] || fail "the first program did not go on"
+		stop; kill -9 "$first"; first=
+		echo "the second was refused, the first went on"
+		;;
+	gone)
+		pair t3
+		settings gone localhost "$ca" t3
+		start gone; says gone 'first copy done'; sleep 2; stop; free gone
+		my -e "insert into t3 values (2); flush logs; do sleep(1)"
+		my -e "purge binary logs to '$(my -e "show master status" | cut -f1)'"
+		my -e "insert into t3 values (3)"
+		start gone; says gone 'no longer has the binlog'; sleep 3; stop
+		[ "$(pg -c 'select count(*) from t3')" = 1 ] || fail "it went on past the missing log"
+		pg -c "select state, detail from pheme_agent.place where source = 'gone'"
+		;;
+	door)
+		# The project's side: a certificate for another name, and one of an authority nobody knows, are refused; so is no TLS.
+		pair t9
+		settings doorok localhost "$ca" t9; cp "$work/doorok.json" "$work/doorname.json"; cp "$work/doorok.json" "$work/doorca.json"
+		(unset PHEME_TEST_TARGET_CA; exec "$bin" "$work/doorca.json" 2>>"$work/doorca.log") & agent=$!
+		says doorca 'UnknownIssuer'; stop
+		door cert key; settings doorname localhost "$ca" t9; start doorname; says doorname 'not valid for name'; stop
+		[ "$(pg -c 'select count(*) from t9')" = 0 ] || fail "a row went to a door whose certificate was not verified"
+		door; settings doorok localhost "$ca" t9
+		python3 - "$work/doorok.json" "$(port "$run-pg" 5432/tcp)" >"$work/doorplain.json" <<'PY2'
+import json, sys
+s = json.load(open(sys.argv[1])); s["project"]["url"] = f"postgres://127.0.0.1:{sys.argv[2]}/postgres?sslmode=disable"; print(json.dumps(s))
+PY2
+		start doorplain; says doorplain 'does not support TLS'; stop
+		start doorok; says doorok 'first copy done'; stop
+		echo "refused: an unknown authority, another name, a server without TLS. Accepted: the right one"
+		;;
+	resume)
+		# Killed in the middle of the copy, over and over, while rows change, move and go: each try goes on where the last
+		# one was. The key has an enum.
+		my -e "set cte_max_recursion_depth = 200000; create table big (k enum('b','a','c'), id int, n int, primary key (k, id));
+			insert into big with recursive g(i) as (select 1 union all select i + 1 from g where i < 120000) select 1 + i % 3, i, 0 from g"
+		pg -c "create table big (k text, id int, n int, primary key (k, id)); grant select, insert, update, delete, truncate on big to copy"
+		settings big localhost "$ca" big
+		start big; tries=0
+		while ! grep -q 'first copy done' "$work/big.log"; do
+			# This try has begun, and has some pages through.
+			for _ in $(seq 300); do [ "$(grep -c '"first copy"' "$work/big.log")" -gt $tries ] && break; sleep 0.1; done
+			sleep 0.7; ! grep -q 'first copy done' "$work/big.log" || break
+			stop; free big; tries=$((tries + 1))
+			[ $tries -lt 60 ] || fail "the copy never ended"
+			i=$((RANDOM % 990))
+			my -e "update big set n = n + 1 where id % 1000 = $i; delete from big where id % 1000 = $i + 1; update big set k = 1 + (k % 3), n = n + 1 where id % 1000 = $i + 2"
+			start big
+		done
+		grep '"first copy"' "$work/big.log" | sed 's/.*after_rows":\([0-9]*\).*/\1/' | tr '\n' ' '; echo "rows were there at each try"
+		! grep '"first copy"' "$work/big.log" | tail -1 | grep -q 'after_rows":0[,}]' || fail "the last try began from nothing"
+		ok=
+		for _ in $(seq 30); do
+			my -e "select k, id, n from big" | tr '\t' '|' | sort >"$work/big.my"; pg -c "select k, id, n from big" | sort >"$work/big.pg"
+			cmp -s "$work/big.my" "$work/big.pg" && ok=1 && break
+			sleep 1
+		done
+		echo "killed $tries times; rows $(wc -l <"$work/big.my") and $(wc -l <"$work/big.pg"), differing $(diff "$work/big.my" "$work/big.pg" | grep -c '^[<>]' || true)"
+		[ -n "$ok" ] || fail "the copied table is not the table"
+		stop
+		;;
+	lost)
+		my -e "create table lossy (id int primary key); insert into lossy with recursive g(i) as (select 1 union all select i + 1 from g where i < 1000) select i from g;
+			insert into lossy select id + 1000 from lossy; insert into lossy select id + 2000 from lossy"
+		pg -c "create table lossy (id int primary key); grant select, insert, update, delete, truncate on lossy to copy"
+		settings lossy localhost "$ca" lossy
+		export PHEME_TEST_SKIP_ROW=lossy; start lossy; unset PHEME_TEST_SKIP_ROW
+		says lossy 'read 3999 rows of lossy, and the table had 4000'; stop
+		! grep -q 'first copy done' "$work/lossy.log" || fail "a copy that lost a row was called done"
+		echo "a page that lost one row of 4,000: stopped, not called done"
+		;;
+	far)
+		# The project 40 ms away and back.
+		my -e "set cte_max_recursion_depth = 100000; create table far (id int primary key, n int);
+			insert into far with recursive g(i) as (select 1 union all select i + 1 from g where i < 50000) select i, 0 from g"
+		pg -c "create table far (id int primary key, n int); grant select, insert, update, delete, truncate on far to copy"
+		python3 "$here/far.py" "$pg_port" 20 >"$work/far.port" & far=$!
+		sleep 1; near=$pg_port; pg_port="$(cat "$work/far.port")"; settings far localhost "$ca" far; pg_port=$near
+		t=$(date +%s); start far; says far 'first copy done'; echo "50,000 rows copied in $(($(date +%s) - t)) s"
+		{ echo "delimiter //"; echo "create procedure small(in many int) begin declare i int default 0; while i < many do set i = i + 1; update far set n = n + 1 where id = i; end while; end//"; } | my
+		my -e "call small(10000)"
+		t=$(date +%s)
+		for _ in $(seq 60); do [ "$(pg -c 'select sum(n) from far')" = 10000 ] && break; sleep 0.5; done
+		[ "$(pg -c 'select sum(n) from far')" = 10000 ] || fail "10,000 small transactions did not arrive in 30 s"
+		echo "10,000 transactions of one row all there $(($(date +%s) - t)) s after the last was made"
+		stop
+		;;
+	cascade)
+		# Foreign keys that change rows MySQL's binlog does not name: on delete and on update, two deep, by the key and by another
+		# column. Killed and cut in the copy and after it, while everything changes; then every table is compared.
+		my <<'SQL'
+set cte_max_recursion_depth = 100000;
+create table p_parent (id int primary key, code int not null unique, n int);
+create table a_child (parent_id int, line int, n int, primary key (parent_id, line), foreign key (parent_id) references p_parent (id) on delete cascade on update cascade);
+create table b_grand (id int primary key, parent_id int, line int, n int, foreign key (parent_id, line) references a_child (parent_id, line) on delete cascade on update cascade);
+create table c_note (id int primary key, parent_id int, n int, foreign key (parent_id) references p_parent (id) on delete set null on update set null);
+create table d_code (id int primary key, code int, n int, foreign key (code) references p_parent (code) on delete set null on update cascade);
+create table z_free (id int primary key, n int);
+insert into p_parent with recursive g(i) as (select 1 union all select i + 1 from g where i < 3000) select i, i, 0 from g;
+insert into a_child with recursive g(i) as (select 0 union all select i + 1 from g where i < 14999) select 1 + i div 5, i % 5, 0 from g;
+insert into b_grand with recursive g(i) as (select 0 union all select i + 1 from g where i < 14999) select i, 1 + i div 5, i % 5, 0 from g;
+insert into c_note select id, id, 0 from p_parent;
+insert into d_code select id, id, 0 from p_parent;
+insert into z_free with recursive g(i) as (select 1 union all select i + 1 from g where i < 90000) select i, 0 from g;
+delimiter //
+create procedure family(in rounds int) begin
+	declare i int default 0; declare k int; declare m int; declare what double;
+	declare continue handler for sqlexception begin rollback; end;
+	while i < rounds do
+		set i = i + 1, k = 1 + floor(rand() * 400), m = 1 + floor(rand() * 400), what = rand();
+		start transaction;
+		if what < 0.12 then delete from p_parent where id = k;
+		elseif what < 0.30 then insert ignore into p_parent values (k, k + 100000, i); insert ignore into a_child values (k, 0, i), (k, 1, i); insert ignore into b_grand values (k * 5, k, 0, i), (k * 5 + 1, k, 1, i);
+		elseif what < 0.42 then if not exists (select 1 from p_parent where id = m) then update p_parent set id = m, n = i where id = k; end if;
+		elseif what < 0.50 then update p_parent set code = m + 200000 where id = k;
+		elseif what < 0.58 then replace into p_parent values (k, k + 300000, i);
+		elseif what < 0.66 then update a_child set line = line + 10, n = i where parent_id = k and line < 5;
+		elseif what < 0.72 then update a_child set parent_id = m where parent_id = k and line = 1;
+		elseif what < 0.80 then update c_note set parent_id = m, n = i where id = k; update d_code set code = (select code from p_parent where id = m), n = i where id = k;
+		elseif what < 0.86 then delete from p_parent where id in (k, m); insert into p_parent values (k, k + 400000, i); insert into a_child values (k, 0, i);
+		elseif what < 0.93 then update b_grand set n = i where parent_id = k;
+		else update z_free set n = n + 1 where id = k * 200; end if;
+		commit; do sleep(0.002);
+	end while; end//
+SQL
+		pg <<'SQL'
+create table p_parent (id int primary key, code int not null unique, n int);
+create table a_child (parent_id int, line int, n int, primary key (parent_id, line), foreign key (parent_id) references p_parent (id) on delete cascade on update cascade);
+create table b_grand (id int primary key, parent_id int, line int, n int, foreign key (parent_id, line) references a_child (parent_id, line) on delete cascade on update cascade);
+create table c_note (id int primary key, parent_id int, n int, foreign key (parent_id) references p_parent (id) on delete set null on update set null);
+create table d_code (id int primary key, code int, n int, foreign key (code) references p_parent (code) on delete set null on update cascade);
+create table z_free (id int primary key, n int);
+SQL
+		grants p_parent a_child b_grand c_note d_code z_free
+		settings fam localhost "$ca" z_free,d_code,c_note,b_grand,a_child,p_parent
+		# Two writers at a time may still meet in a cascade, which MySQL answers with an error no handler catches.
+		writer() { for _ in $(seq "$1"); do my -e "call family(500)" 2>/dev/null || true; done; }
+		writer 18 & writers=($!)
+		at() { pg -c "select coalesce(position -> 'copied' ->> 'table', '') from pheme_agent.place where source = 'fam'"; }
+		midway fam
+		# While it is down one parent goes and another takes its number, its children with it. The binlog names neither's children:
+		# read again over a newer copy, the first would delete the second's.
+		my -e "delete from p_parent where id between 2001 and 2200; update p_parent set id = id - 200 where id between 2201 and 2400"
+		midway fam; start fam; first_rows="$(count p_parent)"
+		for _ in $(seq 400); do [ "$(at)" = b_grand ] && break; sleep 0.05; done
+		pg -c "select count(pg_terminate_backend(pid)) from pg_stat_activity where usename = 'copy'" >/dev/null
+		for _ in $(seq 400); do [ "$(at)" = z_free ] && break; sleep 0.05; done
+		[ "$(at)" = z_free ] || fail "the tables with keys were not copied first"
+		stop; free fam; sleep 0.3; start fam; sleep 1.2; stop; free fam; start fam
+		says fam 'first copy done'
+		grep '"first copy"' "$work/fam.log" | sed 's/.*after_rows":\([0-9]*\).*/\1/' | tr '\n' ' '; echo "rows were kept at each try; started over $(grep -c 'so they start over' "$work/fam.log") times"
+		grep -q 'goes again' "$work/fam.log" || fail "the cut connection was not noticed in the copy"
+		grep '"first copy"' "$work/fam.log" | tail -1 | grep -q 'after_rows":0[,}]' && fail "the free table started over"
+		writer 8 & writers+=($!)
+		kills=0 cuts=0 end=$((SECONDS + 15))
+		while [ $SECONDS -lt $end ]; do
+			sleep "0.$((RANDOM % 9))"
+			if [ $((RANDOM % 2)) = 0 ]; then stop; kills=$((kills + 1)); free fam; start fam; sleep 0.7
+			else cuts=$((cuts + $(pg -c "select count(pg_terminate_backend(pid)) from pg_stat_activity where usename = 'copy'"))); fi
+		done
+		wait "${writers[@]}"
+		same p_parent a_child b_grand c_note d_code z_free
+		! grep -q '"state":"stopped"' "$work/fam.log" || fail "it stopped"
+		echo "after the copy: killed $kills times, cut $cuts times; same on both sides: $(for t in p_parent a_child b_grand c_note d_code z_free; do printf '%s %s, ' $t "$(count $t)"; done)notes set to null $(pg -c 'select count(*) from c_note where parent_id is null')"
+		stop
+		;;
+	owned)
+		# The one place where the program empties tables: killed at each point of it, and started with other settings.
+		family s1; settings s1 localhost "$ca" s1c,s1p
+		dies checked s1
+		[ "$(pg -c "select position is null from pheme_agent.place where source = 's1'")" = t ] || fail "the note was kept without its transaction"
+		pg -c "insert into s1p values (999999, 1)"
+		start s1; says s1 'already has rows in the project'; stop
+		[ "$(count s1p)" = 1 ] || fail "a row that was there is gone"
+		echo "killed before the note was kept: a row written since stays, and the copy is refused"
+
+		family s2; settings s2 localhost "$ca" s2c,s2p
+		dies claimed s2; start s2; says s2 'first copy done'; same s2p s2c; stop
+		echo "killed after the note, before a row: copied"
+
+		family s3; settings s3 localhost "$ca" s3c,s3p
+		dies 'done' s3
+		# While it is down: they have to arrive once it is started again.
+		my -e "update s3p set n = 7 where id <= 50; insert into s3p values (6000, 6); insert into s3c values (60000, 6000); delete from s3p where id = 6000"
+		pg -c "insert into s3p values (999999, 1)"; kept() { [ "$(count s3p)" = 5001 ] && [ "$(count s3c)" = 40000 ] || fail "$1: rows are gone"; }
+		kept "killed as the copy was done"; start s3
+		until_is() { for _ in $(seq 80); do [ "$(pg -c "$1")" = "$2" ] && return 0; net; sleep 0.25; done; fail "it did not go on: $1 is $(pg -c "$1"), not $2"; }
+		until_is "select count(*) from s3p where n = 7" 50; kept "started again"
+		my -e "insert into s3p values (7000, 7)"; until_is "select count(*) from s3p" 5002
+		pg -c "delete from s3p where id = 7000"; stop; free s3; kept "followed"
+		cp "$work/s3.json" "$work/s3.was"
+		settings s3 localhost "$ca" s3p; start s3; says s3 'not the ones this copy began with'; stop; free s3; kept "a table taken out"
+		pair s3x; settings s3 localhost "$ca" s3c,s3p,s3x; : >"$work/s3.log"; start s3; says s3 'was added to this source'; stop; free s3; kept "a table added"
+		sed 's/"name": "s3"/"name": "s3new"/' "$work/s3.was" >"$work/s3new.json"; start s3new; says s3new 'copies into these tables already'; stop; kept "another name"
+		pg -c "create table was as select * from pheme_agent.place where source = 's3'; delete from pheme_agent.place where source in ('s3', 's3new')"
+		start s3new; says s3new 'already have rows in the project'; stop; kept "another name, the old one's place deleted"
+		pg -c "insert into pheme_agent.place select * from was"
+		pg -c "create schema elsewhere"; sed 's/"shop": "public"/"shop": "elsewhere"/' "$work/s3.was" >"$work/s3.json"; : >"$work/s3.log"; start s3; says s3 'Put them back'; stop; free s3; kept "another schema"
+		cp "$work/s3.was" "$work/s3.json"
+		my -e "flush logs; do sleep(1)"; my -e "purge binary logs to '$(my -e "show master status" | cut -f1)'"
+		start s3; says s3 'no longer has the binlog'; stop; free s3; start s3; sleep 2; stop; kept "the binlog gone"
+		echo "once the copy was done, nothing was emptied: a kill, a table out, a table in, another name, another schema, a missing binlog"
+
+		family s4; settings s4 localhost "$ca" s4c,s4p; midway s4
+		had="$(count s4p) $(count s4c)"; still() { [ "$(count s4p) $(count s4c)" = "$had" ] || fail "$1: rows are gone"; }
+		cp "$work/s4.json" "$work/s4.was"
+		sed 's/"name": "s4"/"name": "s4new"/' "$work/s4.was" >"$work/s4new.json"; start s4new; says s4new 'copies into these tables already'; stop; still "another name"
+		settings s4 localhost "$ca" s4p; start s4; says s4 'does not let this program empty them'; stop; free s4; still "a table taken out"
+		my -e "create table s4x (id int primary key, p int, foreign key (p) references s4p (id) on delete cascade)"
+		pg -c "create table s4x (id int primary key, p int references s4p (id) on delete cascade)"; grants s4x; pg -c "insert into s4x values (1, null)"
+		settings s4 localhost "$ca" s4c,s4p,s4x; start s4; says s4 'already has rows in the project'; stop; free s4; still "a table added"; [ "$(count s4x)" = 1 ] || fail "the added table was emptied"
+		sed 's/"shop": "public"/"shop": "elsewhere"/' "$work/s4.was" >"$work/s4.json"; start s4; says s4 'Put them back'; stop; free s4; still "another schema"
+		pg -c "drop table s4x"; my -e "drop table s4x; delete from s4p where id <= 10"; cp "$work/s4.was" "$work/s4.json"
+		start s4; says s4 'first copy done'; same s4p s4c; stop
+		echo "killed midway ($had rows): other settings emptied nothing; with its own it started over, and rows deleted meanwhile are gone"
+		;;
+	points)
+		# Killed at every point where the place changes shape, with changes made while it was down and after it is back. Two tables
+		# tied by a foreign key, one page and two, and a free one of three pages.
+		change() { echo "update $1p set n = n + 1 where id % 7 = 0; delete from $1p where id % 50 = $2; insert into $1p values (1000 + $2, 0); insert into $1c values (5000 + $2, 1000 + $2); update $1z set n = n + 1 where id % 9 = 0; delete from $1z where id % 100 = $2; insert into $1z values (9000 + $2, 0)"; }
+		n=0
+		for point in checked claimed page 'free page' resumed 'last page' 'done' following followed change changed; do
+			n=$((n + 1)); g="g$n"
+			my -e "set cte_max_recursion_depth = 100000; create table ${g}p (id int primary key, n int); create table ${g}c (id int primary key, p int, foreign key (p) references ${g}p (id) on delete cascade); create table ${g}z (id int primary key, n int);
+				insert into ${g}p with recursive g(i) as (select 1 union all select i + 1 from g where i < 200) select i, 0 from g;
+				insert into ${g}c with recursive g(i) as (select 1 union all select i + 1 from g where i < 1600) select i, 1 + i % 200 from g;
+				insert into ${g}z with recursive g(i) as (select 1 union all select i + 1 from g where i < 2600) select i, 0 from g"
+			pg -c "create table ${g}p (id int primary key, n int); create table ${g}c (id int primary key, p int references ${g}p (id) on delete cascade); create table ${g}z (id int primary key, n int)"
+			grants "${g}p" "${g}c" "${g}z"; settings "$g" localhost "$ca" "${g}z,${g}c,${g}p"
+			case "$point" in
+			resumed) dies 'free page' "$g"; my -e "$(change "$g" 1)"; dies resumed "$g" ;;
+			change | changed) dies "$point" "$g" "$(change "$g" 1)" ;;
+			*) dies "$point" "$g" ;;
+			esac
+			# Twice at the same place, where the second try gets there too.
+			case "$point" in claimed | page | 'last page' | following | change) dies "$point" "$g" ;; esac
+			my -e "$(change "$g" 2)"; start "$g"; says "$g" '"state":"live"'; my -e "$(change "$g" 3)"
+			same "${g}p" "${g}c" "${g}z"; stop
+			! grep -q '"state":"stopped"' "$work/$g.log" || fail "$g stopped"
+			echo "killed at '$point': went on, 3 tables the same"
+		done
+		;;
+	refused)
+		no() { # <source> <tables> <what it says>
+			settings "$1" localhost "$ca" "$2"; start "$1"; says "$1" "$3"; stop; }
+		family f1; pg -c "alter table f1c drop constraint f1c_p_fkey"; no f1 f1c,f1p 'alter table \\\\"public\\\\".\\\\"f1c\\\\" add foreign key\|alter table.*f1c.*add foreign key'
+		sql="$(pg -c "select substring(detail from 'alter table.*') from pheme_agent.place where source = 'f1'")"; pg -c "$sql"; free f1; start f1; says f1 'first copy done'; same f1p f1c; stop
+		echo "no key in the project: refused, and the statement it gives works"
+		family f2; pg -c "alter table f2c drop constraint f2c_p_fkey; alter table f2c add foreign key (p) references f2p on delete set null"; no f2 f2c,f2p 'need the same key'
+		family f3; my -e "alter table f3c drop foreign key f3c_ibfk_1"; no f3 f3c,f3p "which MySQL's table has not"
+		no f4 f3p,f1c 'has to be copied too'
+		my -e "create table f5 (id int primary key, p int, foreign key (p) references f5 (id) on delete cascade)"; pg -c "create table f5 (id int primary key, p int references f5 on delete cascade)"; grants f5; no f5 f5 'to itself'
+		[ "$(count f2p) $(count f3p) $(count f5)" = "0 0 0" ] || fail "rows were copied by a source that was refused"
+		echo "another rule, a key MySQL has not, a parent not copied, a key to itself: refused, no row copied"
+		family f6; settings f6 localhost "$ca" f6c,f6p; start f6; says f6 'first copy done'
+		pg -c "alter table f6c drop constraint f6c_p_fkey"; my -e "delete from f6p where id = 1"
+		says f6 'not the ones this copy began with, so they would not'; stop; free f6; [ "$(pg -c 'select count(*) from f6p where id = 1')" = 1 ] || fail "the parent went without its children"
+		pg -c "alter table f6c add foreign key (p) references f6p on delete cascade"; start f6; same f6p f6c
+		my -e "set foreign_key_checks = 0; update f6p set n = 5 where id = 2"; same f6p
+		my -e "set foreign_key_checks = 0; delete from f6p where id = 2"; says f6 'foreign_key_checks = 0'; stop; free f6
+		[ "$(pg -c 'select count(*) from f6c where p = 2')" = 8 ] || fail "children MySQL kept are gone"
+		family f7; settings f7 localhost "$ca" f7c,f7p; start f7; says f7 'first copy done'; sleep 1; my -e "alter table f7c drop foreign key f7c_ibfk_1"; says f7 'the binlog does not say which rows they changed'; stop
+		echo "a key dropped in the project, a parent deleted with the checks off, a key dropped in MySQL: stopped with a sentence, nothing lost"
+		;;
+	*) fail "unknown step $s" ;;
+	esac
+done
+echo "== passed: ${steps[*]}"
