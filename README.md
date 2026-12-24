@@ -10,6 +10,23 @@ Pheme moves every row change of a database, in order, to where it is needed. It 
 It is one program. You name a source and a destination, and what you do not name is off. It runs on SnoutData's
 servers, or on yours when the other database cannot be reached from the internet.
 
+```mermaid
+flowchart LR
+    subgraph yours["Your network"]
+        other[("Your other database<br/>MySQL today")] --> in["Pheme"]
+    end
+    subgraph snout["SnoutData"]
+        cluster[("Your database or cluster")] --> out["Pheme"]
+    end
+    in -- "In: rows, then every change" --> cluster
+    out -- "Out: every change" --> sqs["Amazon SQS"]
+    out --> rabbit["RabbitMQ"]
+    out --> hook["A webhook"]
+    out --> pg[("Another Postgres")]
+    classDef pheme fill:#0f7b6c,stroke:#0f7b6c,color:#ffffff
+    class in,out pheme
+```
+
 Pheme is the Greek goddess of news and rumour.
 
 - [How it works](#how-it-works)
