@@ -1,9 +1,14 @@
 # snout-pheme
 
-Pheme carries every row change out of a Postgres database, in order, to the places that need to know.
-It reads the database's own change log, writes each change to a stored log in object storage, and
-delivers from there to a webhook, an Amazon SQS queue, a RabbitMQ broker or another Postgres
-database. It can also read an outside MySQL database and bring its changes in.
+Pheme moves every row change of a database, in order, to where it is needed. It works both ways:
+
+| Way | From | To |
+|---|---|---|
+| **Out** | your SnoutData database or cluster | Amazon SQS, RabbitMQ, a webhook, or another Postgres database |
+| **In** | another database (MySQL today) | your SnoutData database or cluster |
+
+It is one program. You name a source and a destination, and what you do not name is off. It runs on SnoutData's
+servers, or on yours when the other database cannot be reached from the internet.
 
 Pheme is the Greek goddess of news and rumour.
 
@@ -12,7 +17,7 @@ Pheme is the Greek goddess of news and rumour.
 - [An event](#an-event)
 - [Running it](#running-it)
 - [The connectors](#the-connectors)
-- [Next to a private MySQL](#next-to-a-private-mysql)
+- [Running it on your side](#running-it-on-your-side)
 - [Building it](#building-it)
 - [Threat model](#threat-model)
 
@@ -157,16 +162,17 @@ It says how far behind each server and each destination is, and why one is waiti
 - **A destination that refuses** is tried again after 1 second, then 2, up to every 60 seconds.
   `set_aside_after` puts a change that is refused again and again to one side, so the rest can go on.
 - **Only public addresses.** A connector refuses private, loopback and link local addresses, and a release
-  build has no setting for that. The one exception is the MySQL named in a settings file (below).
+  build has no setting for that. The one exception is the source named in a settings file (below).
 
-## Next to a private MySQL
+## Running it on your side
 
-For a MySQL the internet cannot reach, run the same image in the MySQL's own network, with a settings file:
+When the other database is in a private network, run the same image there with a settings file. Pheme only connects
+out, so nothing in that network has to be opened:
 
     docker run -v "$PWD/pheme:/config:ro" snout-pheme /config/settings.json
 
-The file names a source of kind `mysql` and a destination of kind `cluster`, with the settings in the table
-above. What is not in the file is off: there is no core, no stored log and no API.
+The file names the two ends, with the settings in the table above. Today the source is `mysql` and the destination
+is `cluster`. There is no core, no stored log and no API here.
 
     { "name": "shop",
       "source": { "kind": "mysql", "host": "10.0.0.5", "database": "shop", "tables": ["orders"], "server_id": 88001,
@@ -180,7 +186,7 @@ above. What is not in the file is off: there is no core, no stored log and no AP
   transaction as the rows.
 - Passwords are files of their own. `ca_file` names the authority that signed MySQL's certificate. Both connections
   always use TLS, so there is no `tls`.
-- Only this way may the MySQL be at a private address, and only at the host and port in the file. The destination
+- Only this way may the source be at a private address, and only at the host and port in the file. The destination
   has to be at a public one.
 
 ## Building it
