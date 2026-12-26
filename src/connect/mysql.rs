@@ -38,12 +38,13 @@ use mysql_async::binlog::events::{EventData, OptionalMetaExtractor, RowsEventDat
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable;
-use mysql_async::{BinlogStreamRequest, Conn, OptsBuilder, Row, SslOpts, Value};
+use mysql_async::{BinlogStreamRequest, Conn, OptsBuilder, Row, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
 use crate::api_types::{ChildState, ConnectorSpec, SourceEvents};
 use crate::connect::address;
+use crate::connect::authority;
 use crate::connect::deliver::Backoff;
 use crate::connect::foreign::{Foreign, ForeignKey, Rule, same_keys};
 use crate::connect::home::{Home, Link};
@@ -94,6 +95,8 @@ struct Settings {
 	#[serde(default = "default_port")]
 	port: u16,
 	database: String,
+	/// One at least: `new` says so in words. `null` is what a source saved before they were asked for has.
+	#[serde(default, deserialize_with = "none_as_empty")]
 	tables: Vec<String>,
 	server_id: u32,
 	/// `require` (the default) or `disable`.
@@ -101,6 +104,14 @@ struct Settings {
 	tls: Option<String>,
 	#[serde(default)]
 	zero_dates: ZeroDates,
+	/// The authority that signed the server's certificate, as PEM, trusted in place of those trusted without it
+	/// (`authority.rs`).
+	#[serde(default)]
+	ca_certificate: Option<String>,
+}
+
+fn none_as_empty<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+	Ok(Option::deserialize(from)?.unwrap_or_default())
 }
 
 /// What a zero date (`0000-00-00`) does to the stream.
@@ -790,7 +801,7 @@ pub struct MySqlSource {
 	home: Home,
 	/// Only a source from a settings file has one: where its MySQL may be, a private address too.
 	private: Option<Private>,
-	/// The authority that signed MySQL's certificate, as PEM; without it, the public ones.
+	/// The authority that signed MySQL's certificate, as PEM; without it, those of `authority.rs`.
 	ca: Option<Vec<u8>>,
 	/// `@@server_uuid`, once connected.
 	server: Option<String>,
@@ -804,6 +815,17 @@ impl MySqlSource {
 	pub fn new(spec: &ConnectorSpec, home: Home) -> Result<MySqlSource, String> {
 		let mut settings: Settings = parse("mysql settings", &spec.settings)?;
 		let secret: Secret = parse("mysql secret", &spec.secret)?;
+		// Its end as `COPY_AGAIN` has it: the owner's mail (527) then does not say that changes are kept.
+		if settings.tables.is_empty() {
+			return Err(
+				"it names no tables, so nothing was copied. Name its tables, or remove this source and add it again for a new first copy"
+					.to_string(),
+			);
+		}
+		let ca = match &settings.ca_certificate {
+			Some(pem) => Some(authority::given(pem)?),
+			None => None,
+		};
 		// `db.t` or `t`, always within `database`.
 		let prefix = format!("{}.", settings.database);
 		for t in &mut settings.tables {
@@ -818,7 +840,7 @@ impl MySqlSource {
 			secret,
 			home,
 			private: None,
-			ca: None,
+			ca,
 			server: None,
 			fold: false,
 			note: None,
@@ -892,25 +914,26 @@ impl MySqlSource {
 			None => address::resolve(host, port).await,
 		}
 		.map_err(Stop::Retry)?;
+		Ok(self.opts_to(addr))
+	}
+
+	/// To this address, the certificate checked for the host's name.
+	pub(crate) fn opts_to(&self, addr: std::net::SocketAddr) -> OptsBuilder {
 		let opts = OptsBuilder::default()
 			.ip_or_hostname(addr.ip().to_string())
-			.tcp_port(self.settings.port)
+			.tcp_port(addr.port())
 			.user(Some(self.secret.username.clone()))
 			.pass(Some(self.secret.password.clone()))
 			.db_name(Some(self.settings.database.clone()))
 			.prefer_socket(false);
-		Ok(if self.settings.tls.as_deref() == Some("disable") {
-			opts
-		} else {
-			// The connection goes to the address checked; the certificate is verified for the name.
-			let tls = SslOpts::default().with_danger_tls_hostname_override(Some(host.clone()));
-			opts.ssl_opts(match &self.ca {
-				Some(pem) => tls
-					.with_disable_built_in_roots(true)
-					.with_root_certs(vec![pem.clone().into()]),
-				None => tls,
-			})
-		})
+		if self.settings.tls.as_deref() == Some("disable") {
+			return opts;
+		}
+		opts.ssl_opts(authority::tls(
+			&self.settings.host,
+			self.ca.as_deref(),
+			authority::AMAZON_RDS,
+		))
 	}
 
 	/// A connection to the server this run began with: a name may lead to another one by now.
@@ -2875,6 +2898,37 @@ mod tests {
 			unique: None,
 			ahead: None,
 		}
+	}
+
+	/// The control plane sends `null` for a source saved without tables, and a certificate as its owner gave it.
+	#[test]
+	fn settings_that_cannot_work_are_told_in_words() {
+		let made = |change: serde_json::Value| {
+			let mut settings = serde_json::json!({ "host": "h", "database": "shop", "tables": ["shop.t", "u"], "server_id": 1 });
+			for (name, value) in change.as_object().expect("an object") {
+				settings[name] = value.clone();
+			}
+			let spec: ConnectorSpec = serde_json::from_value(serde_json::json!({
+				"id": "s", "kind": "mysql", "role": "source", "pipeline": "p", "settings": settings,
+				"secret": { "username": "u", "password": "p" },
+			}))
+			.expect("a spec");
+			let core = crate::connect::api::CoreClient::at(0, String::new()).expect("a client");
+			MySqlSource::new(&spec, Home::Core(core))
+		};
+		let source = made(serde_json::json!({})).expect("a source");
+		assert_eq!(source.settings.tables, ["t", "u"]);
+		assert!(source.ca.is_none());
+		for none in [serde_json::json!(null), serde_json::json!([])] {
+			let why = made(serde_json::json!({ "tables": none }))
+				.err()
+				.unwrap_or_default();
+			assert!(why.contains("it names no tables"), "{why}");
+		}
+		let why = made(serde_json::json!({ "ca_certificate": "hello" }))
+			.err()
+			.unwrap_or_default();
+		assert!(why.contains("-----BEGIN CERTIFICATE-----"), "{why}");
 	}
 
 	/// As a pod starts it, from the environment: a private MySQL is refused, whatever its settings say.

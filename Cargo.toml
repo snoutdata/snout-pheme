@@ -59,6 +59,8 @@ webpki-roots = "0.26"
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
+# A small authority and the certificates it signs (src/connect/authority/tests.rs).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 
 # Written out from the stack's workspace, which this crate is published from.

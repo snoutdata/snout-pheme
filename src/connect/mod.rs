@@ -7,6 +7,7 @@
 //! | Part | File |
 //! |---|---|
 //! | a destination's address: public only, checked when it connects | `address.rs` |
+//! | whose signature on a source's certificate is trusted, and Amazon's own for RDS | `authority.rs` |
 //! | the shared delivery loop every destination runs, the `Destination` trait | `deliver.rs` |
 //! | HTTP webhook, SQS, RabbitMQ, a cluster (Postgres through the router) | `webhook.rs`, `sqs.rs`, `rabbitmq.rs`, `cluster.rs` |
 //! | what may be sent at the same time, and what is a barrier | `order.rs` |
@@ -19,6 +20,7 @@
 
 pub mod address;
 pub mod api;
+pub mod authority;
 pub mod child;
 pub mod cluster;
 pub mod deliver;

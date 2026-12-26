@@ -166,7 +166,7 @@ It says how far behind each server and each destination is, and why one is waiti
 | `sqs` | `queue_url`, `region`, `role_arn`, `external_id`, `fifo` | none: it assumes the role |
 | `rabbitmq` | `url_public`, `exchange`, `routing_key` | `username` and `password`, or `uri` |
 | `cluster` (a Postgres database) | `target_url_public`, `schema_map` | `username`, `password` |
-| `mysql` (a source) | `host`, `port`, `database`, `tables`, `server_id`, `tls`, `zero_dates` | `username`, `password` |
+| `mysql` (a source) | `host`, `port`, `database`, `tables`, `server_id`, `tls`, `zero_dates`, `ca_certificate` | `username`, `password` |
 
 - **A webhook** gets `POST {"events": [...]}` with the header `Pheme-Signature: t=<unix time>,v1=<signature>`.
   The signature is the hex HMAC-SHA256 of `<t>.<body>` with the signing secret. Any answer outside 200 to
@@ -175,7 +175,9 @@ It says how far behind each server and each destination is, and why one is waiti
   role with its external id.
 - **MySQL** must write its binlog as rows (`binlog_format = ROW`, `binlog_row_image = FULL`). Each table
   needs a primary key, or a unique key whose columns are all NOT NULL. A change that Pheme cannot carry
-  safely stops the source with a sentence that says why.
+  safely stops the source with a sentence that says why. Its certificate is always checked: against the public
+  authorities, Amazon's own for a host under `rds.amazonaws.com` ([certs](./certs/README.md)), or the one authority you
+  give, as text in `ca_certificate`.
 - **A destination that refuses** is tried again after 1 second, then 2, up to every 60 seconds.
   `set_aside_after` puts a change that is refused again and again to one side, so the rest can go on.
 - **Only public addresses.** A connector refuses private, loopback and link local addresses, and a release
@@ -200,7 +202,8 @@ The file names the two ends, each with a kind and its settings from the table ab
 - It copies the tables you name and follows their changes. It only makes outgoing connections, listens on nothing
   and keeps nothing on disk. Its place is saved in the destination, in the table `pheme.place`, in the same
   transaction as the rows.
-- Passwords are files of their own. `ca_file` names the authority that signed MySQL's certificate. Both connections
+- Passwords are files of their own. `ca_file` names the authority that signed MySQL's certificate; a public one, and
+  Amazon's for RDS and Aurora, are known without it. Both connections
   always use TLS, so there is no `tls`.
 - Only this way may the source be at a private address, and only at the host and port in the file. The destination
   has to be at a public one.
