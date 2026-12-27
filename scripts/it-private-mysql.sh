@@ -8,6 +8,7 @@
 # Containers pheme-private-<pid>-*, removed after. Without a router the program's Postgres connection has no TLS (a debug build's switch).
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; stack="$(cd "$here/.." && pwd)"
+. "$stack/scripts/absent.sh"
 steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points remove); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
 run="pheme-private-$$"; work="$(mktemp -d "${TMPDIR:-/tmp}/pheme-private.XXXXXX")"; pheme=; first=; far=
 export PHEME_TEST_PRIVATE_DESTINATIONS=1
@@ -298,7 +299,7 @@ PY2
 			start big
 		done
 		grep '"first copy"' "$work/big.log" | sed 's/.*after_rows":\([0-9]*\).*/\1/' | tr '\n' ' '; echo "rows were there at each try"
-		! grep '"first copy"' "$work/big.log" | tail -1 | grep -q 'after_rows":0[,}]' || fail "the last try began from nothing"
+		grep '"first copy"' "$work/big.log" | tail -1 | absent 'after_rows":0[,}]' || fail "the last try began from nothing"
 		ok=
 		for _ in $(seq 30); do
 			my -e "select k, id, n from big" | tr '\t' '|' | sort >"$work/big.my"; pg -c "select k, id, n from big" | sort >"$work/big.pg"
@@ -400,7 +401,7 @@ SQL
 		says fam 'first copy done'
 		grep '"first copy"' "$work/fam.log" | sed 's/.*after_rows":\([0-9]*\).*/\1/' | tr '\n' ' '; echo "rows were kept at each try; started over $(grep -c 'so they start over' "$work/fam.log") times"
 		grep -q 'goes again' "$work/fam.log" || fail "the cut connection was not noticed in the copy"
-		grep '"first copy"' "$work/fam.log" | tail -1 | grep -q 'after_rows":0[,}]' && fail "the free table started over"
+		grep '"first copy"' "$work/fam.log" | tail -1 | absent 'after_rows":0[,}]' || fail "the free table started over"
 		writer 8 & writers+=($!)
 		kills=0 cuts=0 end=$((SECONDS + 15))
 		while [ $SECONDS -lt $end ]; do
