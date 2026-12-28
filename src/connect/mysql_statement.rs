@@ -285,6 +285,70 @@ fn step_of(part: &[Token]) -> Option<Option<Step>> {
 	None
 }
 
+/// What a statement makes, changes or drops: the first of these words in it, whatever stands before (`or replace`, a definer).
+const KINDS: [&str; 12] = [
+	"table",
+	"index",
+	"view",
+	"trigger",
+	"procedure",
+	"function",
+	"event",
+	"database",
+	"schema",
+	"user",
+	"role",
+	"server",
+];
+
+/// Whether it only names the listed tables: rights on them, their statistics, something made beside them. Their columns and
+/// rows stay, and what a trigger or a procedure does later is in the binlog as rows.
+fn only_names(
+	tokens: &[Token],
+	default_schema: &str,
+	listed: &dyn Fn(&str, &str) -> Option<String>,
+) -> bool {
+	let first = |words: &[&str]| {
+		tokens
+			.first()
+			.is_some_and(|t| words.iter().any(|w| t.is(w)))
+	};
+	if first(&["grant", "revoke"]) {
+		return true;
+	}
+	// MariaDB's `analyze update …` does the update.
+	if first(&["analyze", "optimize"]) {
+		return tokens
+			.iter()
+			.skip(1)
+			.take(2)
+			.any(|t| t.is("table") || t.is("tables"));
+	}
+	if !first(&["create", "alter", "drop"]) {
+		return false;
+	}
+	let Some(at) = tokens.iter().position(|t| KINDS.iter().any(|k| t.is(k))) else {
+		return false;
+	};
+	if ["view", "trigger", "procedure", "function", "event"]
+		.iter()
+		.any(|k| tokens[at].is(k))
+	{
+		return true;
+	}
+	// Another table, which this one is copied into or pointed to by. One that is given a listed name was told before.
+	let mut of = at + 1;
+	while ["if", "not", "exists"]
+		.iter()
+		.any(|w| tokens.get(of).is_some_and(|t| t.is(w)))
+	{
+		of += 1;
+	}
+	tokens[at].is("table")
+		&& tokens.get(of).is_some_and(|t| t.name().is_some())
+		&& target(tokens, of, default_schema, listed).is_none()
+}
+
 /// Read one statement; `listed` gives a table the source reads its name, from a schema and a table.
 pub fn read(
 	sql: &str,
@@ -393,6 +457,9 @@ pub fn read(
 				"rows of {table} came or went with a partition or a tablespace, which the binlog does not list"
 			));
 		}
+	}
+	if only_names(&tokens, default_schema, listed) {
+		return Statement::Other;
 	}
 	match change_of(&tokens, default_schema, listed) {
 		Some((table, change)) => Statement::Alters(vec![table], change),
@@ -516,8 +583,6 @@ mod tests {
 			"alter table orders add a int after b partition by hash (a)",
 			"alter table orders alter column a set default 1",
 			"alter table orders engine=innodb",
-			"alter table items add column orders int",
-			"create view v as select * from orders",
 		] {
 			assert_eq!(change(sql), Change::Unknown, "{sql}");
 		}
@@ -548,10 +613,107 @@ mod tests {
 			"insert into items select * from orders",
 			"insert into items values ('orders')",
 			"SAVEPOINT `a`",
+			// These name the table and leave it as it is. Taken for changes of it, two of them with rows between, read late,
+			// asked for a new first copy.
+			"grant select on shop.orders to 'less'@'%'",
+			"REVOKE SELECT (`id`) ON `shop`.`orders` FROM `less`@`%`",
+			"analyze table orders",
+			"optimize no_write_to_binlog table items, orders",
+			"create or replace algorithm=merge definer=`table`@`%` sql security definer view seen as select a from orders",
+			"CREATE DEFINER=`root`@`%` TRIGGER t BEFORE INSERT ON orders FOR EACH ROW set new.a = 1",
+			"create definer=root@localhost procedure p() begin alter table orders add column z int; end",
+			"alter table items add column orders int",
+			"create view v as select * from orders",
+			"create table copied like orders",
+			"create table if not exists copied as select * from shop.orders",
+			"alter table items add foreign key (o) references orders (id)",
 			"XA COMMIT X'31',X'',1",
 			"",
 		] {
 			assert_eq!(of(sql), Statement::Other, "{sql}");
+		}
+		// And these do not leave it: they are read as before.
+		for sql in [
+			"alter table orders add column view int",
+			"alter table orders engine = innodb",
+			"create table if not exists orders (id int)",
+			"alter table orders partition by hash (id) partitions 4",
+			"repair table orders",
+		] {
+			assert!(
+				matches!(of(sql), Statement::Alters(t, _) if t == ["orders"]),
+				"{sql}: {:?}",
+				of(sql)
+			);
+		}
+		// They look like the harmless ones: run from a comment, the copied name the one that is made, or a column named so.
+		for sql in [
+			"/*!50000 ALTER TABLE orders drop column a */",
+			"/*!50000 alter */ table `shop`.`orders` drop column a",
+			"/*+ no_merge() */ alter table orders drop column a",
+			"/* grant */ alter table orders drop column a",
+			"create table orders like items",
+			"create table `shop`.`orders` as select * from items",
+			"alter table orders add column grant int",
+			"alter table orders drop column view, add column `trigger` int",
+			"create index view on orders (n)",
+			"drop index trigger on `shop`.`orders`",
+			"analyze update orders set n = 1",
+		] {
+			let read = of(sql);
+			assert!(!matches!(read, Statement::Other), "{sql}: {read:?}");
+		}
+		for sql in [
+			"rename table items to orders",
+			"rename table `items` to `shop`.`orders`",
+			"drop table items, orders",
+			"drop table if exists items, `shop`.`orders`",
+			"create or replace table orders like items",
+			"alter table items add column view int, rename to `orders`",
+		] {
+			assert!(
+				matches!(of(sql), Statement::Breaks(_)),
+				"{sql}: {:?}",
+				of(sql)
+			);
+		}
+		assert_eq!(of("truncate orders"), Statement::Truncate("orders".into()));
+		assert_eq!(
+			of("TRUNCATE TABLE `shop`.`orders`"),
+			Statement::Truncate("orders".into())
+		);
+		// A server that does not tell upper from lower case: `listed` does the comparing, and both ways hold.
+		let folds = |schema: &str, table: &str| {
+			(schema.eq_ignore_ascii_case("shop") && table.eq_ignore_ascii_case("orders"))
+				.then(|| "orders".to_string())
+		};
+		let of = |sql: &str| read(sql, "shop", "shop", &folds);
+		for sql in [
+			"ALTER TABLE ORDERS DROP COLUMN a",
+			"alter table `Shop`.`Orders` drop column a",
+			"create table Orders like items",
+		] {
+			assert!(
+				matches!(of(sql), Statement::Alters(t, _) if t == ["orders"]),
+				"{sql}: {:?}",
+				of(sql)
+			);
+		}
+		assert!(matches!(
+			of("rename table items to `SHOP`.`ORDERS`"),
+			Statement::Breaks(_)
+		));
+		assert_eq!(of("GRANT SELECT ON `Shop`.`Orders` TO a"), Statement::Other);
+		let of = |sql: &str| read(sql, "shop", "shop", &listed);
+		for sql in [
+			"alter table items rename to orders",
+			"alter table items exchange partition p with table orders",
+		] {
+			assert!(
+				matches!(of(sql), Statement::Breaks(_)),
+				"{sql}: {:?}",
+				of(sql)
+			);
 		}
 		assert_eq!(of("BEGIN"), Statement::Begin);
 		assert_eq!(of("COMMIT"), Statement::Commit);

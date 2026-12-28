@@ -2,7 +2,7 @@
 # Pheme started from a settings file, end to end on this machine: MySQL 8.0 with a certificate from an authority made
 # here, Postgres 19 as the project, owned by a login that is no superuser, and Pheme as a debug build. Triggers in MySQL journal every change, triggers in Postgres every
 # change that arrives, and the two journals are compared, change by change, with the final rows.
-#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points remove latin1 skip check rights narrowed]
+#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points latin1 skip check rights narrowed remove]
 # PHEME_ROUTER=<a snout-lepis image>: the program reaches Postgres through that router over TLS, its certificate checked, as it
 # does a project; a router restarts in the middle too.
 # PHEME_BIN=<another debug build>: to see that a build with a fault in it does not pass.
@@ -10,7 +10,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; stack="$(cd "$here/.." && pwd)"
 . "$stack/scripts/absent.sh"
-steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points remove latin1 skip check rights narrowed); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
+steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points latin1 skip check rights narrowed remove); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
 run="pheme-private-$$"; work="$(mktemp -d "${TMPDIR:-/tmp}/pheme-private.XXXXXX")"; pheme=; first=; far=
 export PHEME_TEST_PRIVATE_DESTINATIONS=1
 cleanup() {
@@ -739,9 +739,16 @@ SQL
 		done
 		[ -z "$bad" ] || fail "${bad#; }"
 		for t in n_kept n_shape; do my -e "grant select on shop.$t to less"; done
-		start n_kept; for _ in $(seq 40); do [ "$(count n_kept)" = 2 ] && break; sleep 0.5; done; stop
-		[ "$(pg -c "select id, a, b, c from n_kept order by id" | tr '\n' ' ')" = "1|a1|b1|c1 2|a2|b2|c2 " ] || fail "n_kept did not go on whole"
-		echo "stopped at the next start and at the next ALTER, nothing in a wrong column, and went on whole with the right given back"
+		# It goes on, and stays: a row that arrived says nothing of what comes after it, so more is asked of it. In the binlog
+		# by now, with rows between: the revoke, two grants, and statements that name the table and leave it as it is.
+		my -e "analyze table n_kept; insert into n_kept values (3, 'a3', 'b3', 'c3'); optimize table n_kept; create view n_seen as select a from n_kept;
+			create trigger n_t before insert on n_kept for each row set new.a = new.a; update n_kept set c = 'c1' where id = 1; insert into n_kept values (4, 'a4', 'b4', 'c4')"
+		start n_kept; for _ in $(seq 40); do [ "$(count n_kept)" = 4 ] && break; sleep 0.5; done
+		my -e "grant select on shop.n_kept to less; insert into n_kept values (5, 'a5', 'b5', 'c5')"
+		for _ in $(seq 20); do [ "$(count n_kept)" = 5 ] && break; sleep 0.5; done; stop
+		absent 'altered more than once' <"$work/n_kept.log" || fail "statements that change nothing in the table asked for a new first copy"
+		[ "$(pg -c "select id, a, b, c from n_kept order by id" | tr '\n' ' ')" = "1|a1|b1|c1 2|a2|b2|c2 3|a3|b3|c3 4|a4|b4|c4 5|a5|b5|c5 " ] || fail "n_kept did not go on whole: $(pg -c "select id, a, b, c from n_kept order by id" | tr '\n' ' ')"
+		echo "stopped at the next start and as soon as the grant was read, nothing in a wrong column, and went on for good with the right given back"
 		;;
 	*) fail "unknown step $s" ;;
 	esac
