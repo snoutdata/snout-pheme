@@ -14,6 +14,7 @@ use crate::connect::home::Home;
 use crate::connect::mysql::MySqlSource;
 use crate::connect::rabbitmq::RabbitMq;
 use crate::connect::sqs::Sqs;
+use crate::connect::steps::Steps;
 use crate::connect::webhook::Webhook;
 
 /// What the supervisor hands one child: its spec, secret included, and its own token for the core's API.
@@ -44,6 +45,7 @@ pub async fn run(expected_id: Option<&str>) -> Result<(), String> {
 	let result = match (spec.role, spec.kind.as_str()) {
 		(Role::Source, "mysql") => match MySqlSource::new(&spec, Home::Core(core.clone())) {
 			Ok(source) => {
+				tell_alive(&core, &spec.id, source.steps.clone());
 				source.run().await;
 				Ok(())
 			}
@@ -64,6 +66,19 @@ pub async fn run(expected_id: Option<&str>) -> Result<(), String> {
 		std::future::pending::<()>().await;
 	}
 	Ok(())
+}
+
+/// While its work is under way, and only then (`steps.rs`).
+fn tell_alive(core: &CoreClient, id: &str, steps: Steps) {
+	let (core, id) = (core.clone(), id.to_string());
+	tokio::spawn(async move {
+		// One not told is told again before the core takes it for quiet.
+		steps
+			.tell(|| async {
+				let _ = core.alive(&id).await;
+			})
+			.await;
+	});
 }
 
 /// The core counts them, however often it has ended itself.
@@ -88,6 +103,7 @@ async fn destination<D: Destination>(
 	made: Result<D, String>,
 ) -> Result<(), String> {
 	let mut destination = made?;
+	tell_alive(core, &spec.id, destination.steps());
 	let delivery = Delivery::new(&spec.id, spec.delivery.as_ref());
 	deliver::run(core, &delivery, &mut destination).await;
 	Ok(())

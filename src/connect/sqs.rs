@@ -26,10 +26,14 @@ use crate::api_types::ConnectorSpec;
 use crate::connect::deliver::{Cause, Destination, Progress, Refusal};
 use crate::connect::order::{table_name, waves};
 use crate::connect::parse;
+use crate::connect::steps::Steps;
 use crate::event::Event;
 use crate::sigv4::{self, Credentials};
 
 /// SQS's limits on one message and on one `SendMessageBatch`.
+const CALL_WITHIN: Duration = Duration::from_secs(30);
+/// What a call takes beside its time limit.
+const SPARE: Duration = Duration::from_secs(5);
 const MAX_ENTRIES: usize = 10;
 const MAX_BYTES: usize = 256 * 1024;
 /// Assumed credentials are renewed this long before they expire.
@@ -146,7 +150,7 @@ impl Sqs {
 			.fifo
 			.unwrap_or(settings.queue_url.ends_with(".fifo"));
 		let http = reqwest::Client::builder()
-			.timeout(Duration::from_secs(30))
+			.timeout(CALL_WITHIN)
 			.build()
 			.map_err(|e| e.to_string())?;
 		Ok(Sqs {
@@ -255,6 +259,10 @@ impl Sqs {
 }
 
 impl Destination for Sqs {
+	fn steps(&self) -> Steps {
+		self.progress.steps.clone()
+	}
+
 	async fn deliver(&mut self, batch_id: &str, events: &[Event]) -> Result<(), Refusal> {
 		self.progress.begin(batch_id);
 		// A standard queue keeps no order, so its calls are filled as they come.
@@ -286,6 +294,8 @@ impl Sqs {
 	/// One `SendMessageBatch`; the entries that arrived are marked, whatever the others did.
 	async fn send(&mut self, call: &[Entry]) -> Result<(), Refusal> {
 		let queue = self.settings.queue_url.clone();
+		// Its credentials first, by a call of their own.
+		self.progress.steps.within(CALL_WITHIN * 2 + SPARE);
 		let credentials = self.credentials().await?;
 		let host = reqwest::Url::parse(&queue)
 			.ok()

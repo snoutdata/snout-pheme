@@ -95,12 +95,42 @@ pub type SourceSlot = Arc<tokio::sync::OnceCell<Arc<SourceFeed>>>;
 /// What a source is told while its log is not open yet: come back (a 503, which a source retries).
 pub const NOT_OPEN: &str = "the core has not opened this source's log yet; its status says why";
 
+/// Where the source goes on from, in its own words, and as 16 hex digits.
+type Place = (Value, String);
+
+/// Resume points that wait until the changes before them are in object storage, each by the last of those changes.
+#[derive(Default)]
+struct Places(BTreeMap<Position, Place>);
+
+impl Places {
+	/// The source's place moved with nothing changed (a quiet binlog). Given back when it is to be saved now, so that a restart
+	/// does not reach back to a purged binlog; else it waits for the last change taken, and for no later one: none may come.
+	fn quiet(&mut self, place: Place, appended: Position, shipped: Position) -> Option<Place> {
+		if appended <= shipped {
+			// What waits is older, and is not saved over this one.
+			self.0.clear();
+			return Some(place);
+		}
+		self.0.split_off(&appended);
+		self.0.insert(appended, place);
+		None
+	}
+
+	/// The newest place whose changes are all stored, once `shipped` is.
+	fn shipped(&mut self, shipped: Position) -> Option<Place> {
+		let later = self
+			.0
+			.split_off(&Position::new(shipped.lsn, shipped.seq.saturating_add(1)));
+		let done = std::mem::replace(&mut self.0, later);
+		done.into_iter().next_back().map(|(_, place)| place)
+	}
+}
+
 pub struct SourceFeed {
 	pub connector: String,
 	pub log: Arc<NodeLog>,
 	db: Arc<Mutex<tokio_postgres::Client>>,
-	/// Resume points of accepted, not yet shipped, positions.
-	pending: Mutex<BTreeMap<Position, (Value, String)>>,
+	pending: Mutex<Places>,
 }
 
 impl SourceFeed {
@@ -113,7 +143,7 @@ impl SourceFeed {
 			connector: connector.to_string(),
 			log,
 			db,
-			pending: Mutex::new(BTreeMap::new()),
+			pending: Mutex::new(Places::default()),
 		})
 	}
 
@@ -136,17 +166,17 @@ impl SourceFeed {
 		}
 		check_push(&self.log, &events).await?;
 		if events.is_empty() {
-			// Only the source's place moved (a quiet binlog's heartbeat). With nothing of its own waiting
-			// to be shipped it is saved now, so a restart does not reach back to a purged binlog.
-			let idle = self.pending.lock().await.is_empty()
-				&& self.log.last_appended() <= self.log.shipped();
-			if idle {
+			// Held until it is saved: a shipment that ends meanwhile saves its place before or after this one, not over it.
+			let mut pending = self.pending.lock().await;
+			let place = (body.position, body.lsn);
+			let (appended, shipped) = (self.log.last_appended(), self.log.shipped());
+			if let Some((position, lsn)) = pending.quiet(place, appended, shipped) {
 				let db = self.db.lock().await;
-				positions::save_source_position(&db, &self.connector, &body.position, &body.lsn)
+				positions::save_source_position(&db, &self.connector, &position, &lsn)
 					.await
 					.map_err(|e| Refused::Bad(e.to_string()))?;
-				return Ok(());
 			}
+			return Ok(());
 		}
 		let last = events
 			.last()
@@ -155,14 +185,14 @@ impl SourceFeed {
 		// The resume point is known before the log has the changes, so a shipment right after the append
 		// finds it (the pending lock is held across the append; `on_shipped` waits for it).
 		let mut pending = self.pending.lock().await;
-		let before = pending.insert(last, (body.position, body.lsn));
+		let before = pending.0.insert(last, (body.position, body.lsn));
 		if let Err(e) = self.log.append(events).await {
 			match before {
 				Some(was) => {
-					pending.insert(last, was);
+					pending.0.insert(last, was);
 				}
 				None => {
-					pending.remove(&last);
+					pending.0.remove(&last);
 				}
 			}
 			return Err(Refused::Bad(e.to_string()));
@@ -172,14 +202,8 @@ impl SourceFeed {
 
 	/// Save the resume point of the newest position now in object storage.
 	pub async fn on_shipped(&self, shipped: Position) -> Result<(), String> {
-		let ready = {
-			let mut pending = self.pending.lock().await;
-			let later =
-				pending.split_off(&Position::new(shipped.lsn, shipped.seq.saturating_add(1)));
-			let done = std::mem::replace(&mut *pending, later);
-			done.into_iter().next_back()
-		};
-		if let Some((_, (position, lsn))) = ready {
+		let mut pending = self.pending.lock().await;
+		if let Some((position, lsn)) = pending.shipped(shipped) {
 			let db = self.db.lock().await;
 			positions::save_source_position(&db, &self.connector, &position, &lsn)
 				.await
@@ -215,6 +239,9 @@ impl SourceFeed {
 		}
 	}
 }
+
+#[cfg(test)]
+mod place_tests;
 
 #[cfg(test)]
 mod tests {

@@ -21,6 +21,7 @@ use crate::connect::address;
 use crate::connect::deliver::{Cause, Destination, Progress, Refusal};
 use crate::connect::order::stages;
 use crate::connect::parse;
+use crate::connect::steps::Steps;
 use crate::event::Event;
 
 #[derive(Debug, Deserialize)]
@@ -49,8 +50,12 @@ struct Secret {
 	headers: BTreeMap<String, String>,
 }
 
+/// What a call takes beside its time limit.
+const SPARE: Duration = Duration::from_secs(5);
+
 pub struct Webhook {
 	http: reqwest::Client,
+	timeout: Duration,
 	url: String,
 	/// The URL as messages show it (`address::shown`).
 	shown: String,
@@ -67,8 +72,9 @@ impl Webhook {
 		let secret: Secret = parse("webhook secret", &spec.secret)?;
 		let url = reqwest::Url::parse(&settings.url).map_err(|e| format!("webhook url: {e}"))?;
 		address::check_url(&url)?;
+		let timeout = Duration::from_millis(settings.timeout_ms.max(1));
 		let http = reqwest::Client::builder()
-			.timeout(Duration::from_millis(settings.timeout_ms.max(1)))
+			.timeout(timeout)
 			.redirect(reqwest::redirect::Policy::none())
 			.no_proxy()
 			.dns_resolver(address::Checked::resolver())
@@ -78,6 +84,7 @@ impl Webhook {
 		headers.extend(secret.headers);
 		Ok(Webhook {
 			http,
+			timeout,
 			shown: address::shown(&settings.url),
 			url: settings.url,
 			lanes: settings.lanes.max(1),
@@ -124,6 +131,7 @@ impl Webhook {
 		let body = crate::event::json_bytes(&Body { events })
 			.map_err(|e| Refusal::event(e.to_string()))?;
 		let t = crate::event::now_micros() / 1_000_000;
+		self.progress.steps.within(self.timeout + SPARE);
 		let mut request = self
 			.http
 			.post(&self.url)
@@ -160,6 +168,10 @@ impl Webhook {
 }
 
 impl Destination for Webhook {
+	fn steps(&self) -> Steps {
+		self.progress.steps.clone()
+	}
+
 	async fn deliver(&mut self, batch_id: &str, events: &[Event]) -> Result<(), Refusal> {
 		self.progress.begin(batch_id);
 		// Judged over the whole batch, so a call that goes again holds what it held before.

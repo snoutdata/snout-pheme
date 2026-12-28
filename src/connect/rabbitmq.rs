@@ -24,6 +24,7 @@ use crate::connect::address;
 use crate::connect::deliver::{Cause, Destination, Progress, Refusal};
 use crate::connect::order::{fitting_id, op_name, waves};
 use crate::connect::parse;
+use crate::connect::steps::Steps;
 use crate::event::Event;
 
 #[derive(Debug, Deserialize)]
@@ -136,6 +137,10 @@ impl RabbitMq {
 }
 
 impl Destination for RabbitMq {
+	fn steps(&self) -> Steps {
+		self.progress.steps.clone()
+	}
+
 	async fn deliver(&mut self, batch_id: &str, events: &[Event]) -> Result<(), Refusal> {
 		self.progress.begin(batch_id);
 		for wave in waves(events) {
@@ -167,10 +172,12 @@ impl Destination for RabbitMq {
 impl RabbitMq {
 	/// Publish these events and wait for each one's confirm; the confirmed ones are marked.
 	async fn publish(&mut self, events: &[&Event]) -> Result<(), Refusal> {
+		self.progress.steps.within(ANSWERS_WITHIN);
 		let channel = self.channel().await?;
 		let mut confirms = Vec::with_capacity(events.len());
 		let mut refused = None;
 		for e in events {
+			self.progress.steps.within(ANSWERS_WITHIN);
 			let body = serde_json::to_vec(e).map_err(|err| Refusal::event(err.to_string()))?;
 			let key = routing_key(&self.routing_key, e);
 			if key.len() > MAX_SHORT {
@@ -202,6 +209,7 @@ impl RabbitMq {
 			}
 		}
 		for (e, key, confirm) in confirms {
+			self.progress.steps.within(ANSWERS_WITHIN);
 			let refusal = match confirm.await {
 				Ok(Confirmation::Ack(None)) => {
 					self.progress.mark(&e.id);
@@ -246,6 +254,8 @@ impl RabbitMq {
 
 /// The longest AMQP short string (a message id, a routing key), in bytes.
 const MAX_SHORT: usize = 255;
+/// A broker that takes longer for one message has stopped taking them (its memory or its disk is full): its connector goes quiet.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
 
 fn too_large(error: &str) -> bool {
 	error.contains("PRECONDITION") && error.contains("larger than")

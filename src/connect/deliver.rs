@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use crate::api_types::{Batch, ChildState, ChildStatus, ConnectorConfig, SetAside};
 use crate::connect::api::{Core, CoreError};
+use crate::connect::steps::Steps;
 use crate::event::Event;
 use crate::turns::{SMALL, Turns};
 
@@ -102,6 +103,11 @@ pub trait Destination {
 		false
 	}
 
+	/// Where its `deliver` tells each step it takes: a call, a transaction.
+	fn steps(&self) -> Steps {
+		Steps::default()
+	}
+
 	/// Its last `deliver` was ended before it answered.
 	fn given_up(&mut self) {}
 
@@ -117,6 +123,7 @@ pub struct Progress {
 	done: HashSet<String>,
 	/// Those that go in calls of their own: their call was refused, and not said for which of them.
 	alone: HashSet<String>,
+	pub steps: Steps,
 }
 
 impl Progress {
@@ -414,6 +421,7 @@ async fn attempt<C: Core, D: Destination>(
 	if !tried.aside.is_empty() {
 		events.to_mut().retain(|e| !tried.aside.contains(&e.id));
 	}
+	let steps = destination.steps();
 	loop {
 		let result = if events.is_empty() {
 			Ok(())
@@ -433,6 +441,7 @@ async fn attempt<C: Core, D: Destination>(
 				}
 			}
 		};
+		steps.done();
 		let refusal = match result {
 			Ok(()) if !tried.aside.is_empty() => {
 				return Settled::SetAside(SetAside {

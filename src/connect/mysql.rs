@@ -56,6 +56,7 @@ use crate::connect::parse;
 use crate::connect::place::{PLACE_COPY_AGAIN, Target, dies_at};
 use crate::connect::settings::Private;
 use crate::connect::source_link::LinkError;
+use crate::connect::steps::Steps;
 use crate::event::{Event, Op, Position, Source, now_micros, rfc3339_micros};
 use crate::limit;
 
@@ -90,6 +91,8 @@ const COPY_TRIES: u32 = 100;
 const HOLD_COPY: Duration = Duration::from_secs(600);
 /// A run this long starts the backoff over.
 const STEADY: Duration = Duration::from_secs(60);
+/// The longest a query of a first copy is taken to be at work: one page, or a look at all of a table's keys.
+const STEP_WITHIN: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Deserialize)]
 struct Settings {
@@ -824,6 +827,8 @@ pub struct MySqlSource {
 	fold: bool,
 	/// What the status says beside `live`: the zero dates read as NULL.
 	note: Option<String>,
+	/// Told while it is not following: then it asks the core every few seconds.
+	pub steps: Steps,
 }
 
 impl MySqlSource {
@@ -877,6 +882,7 @@ impl MySqlSource {
 			server: None,
 			fold: false,
 			note: None,
+			steps: Steps::default(),
 		})
 	}
 
@@ -1019,6 +1025,7 @@ impl MySqlSource {
 
 	async fn run_once(&mut self) -> Result<(), Stop> {
 		self.server = None;
+		self.steps.within(STEP_WITHIN);
 		let mut link = self.home.link(&self.id).await?;
 		let mut conn = self.connect().await?;
 		check_binlog(&mut conn, &self.settings.database).await?;
@@ -1060,6 +1067,7 @@ impl MySqlSource {
 		}
 		let copying = saved.as_ref().is_none_or(|p| p.copying);
 		self.fed(&link, &now, copying).await?;
+		self.steps.within(STEP_WITHIN);
 		let foreign = self.foreign(&mut link, &mut conn, &now, copying).await?;
 		let start = match saved {
 			Some(p) if !p.copying => {
@@ -1073,6 +1081,7 @@ impl MySqlSource {
 					.await?
 			}
 		};
+		self.steps.done();
 		self.note = nulled_said(&start.nulled);
 		self.live().await;
 		self.follow(&mut link, start, saved_lsn).await
@@ -1441,6 +1450,7 @@ impl MySqlSource {
 			.iter()
 			.map(|t| format!("{db}.{}", quote(t)))
 			.collect();
+		self.steps.within(STEP_WITHIN);
 		let mut lock = self.connect().await?;
 		if let Err(e) = lock
 			.query_drop(format!("flush tables {} with read lock", names.join(", ")))
@@ -1639,6 +1649,7 @@ impl MySqlSource {
 			let mut sent: u64 = 0;
 			let mut skipped = false;
 			loop {
+				self.steps.within(STEP_WITHIN);
 				// Read row by row, and sent on whenever enough is held: rows may be of any size.
 				let mut rows = match &last {
 					None => copy.exec_iter(format!("{from} {order}"), ()).await?,
@@ -3115,6 +3126,7 @@ mod tests {
 			server: None,
 			fold: false,
 			note: None,
+			steps: Steps::default(),
 		}
 	}
 

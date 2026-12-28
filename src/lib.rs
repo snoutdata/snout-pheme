@@ -12,6 +12,7 @@ pub mod config;
 pub mod connect;
 pub mod copy;
 pub mod event;
+pub mod heard;
 pub mod lease;
 pub mod limit;
 pub mod log;

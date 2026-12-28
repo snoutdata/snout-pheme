@@ -29,10 +29,12 @@ use crate::connect::api::CoreClient;
 use crate::connect::deliver::{Cause, Destination, Progress, Refusal};
 use crate::connect::order::{empties, key_changed};
 use crate::connect::place::{Call, PREPARED_MOST, in_order};
+use crate::connect::steps::Steps;
 use crate::connect::{parse, quote_ident};
 use crate::event::{Event, Op, Source};
 use crate::lease::HOLDS;
 use crate::positions::quote_literal;
+use crate::turns::Turns;
 
 #[derive(Debug, Deserialize)]
 struct Settings {
@@ -165,21 +167,15 @@ impl Cluster {
 			};
 			made.extend(some);
 		}
+		let bytes = events.iter().map(Event::weight).sum();
+		self.progress.steps.within(Turns::time(bytes));
 		self.client().await?;
 		let until = self.until(batch_id).await?;
 		held_for_a_test(&made).await;
 		let Some(client) = &self.client else {
 			return Ok(false);
 		};
-		match apply_together(
-			client,
-			events.iter().map(Event::weight).sum(),
-			&mut self.prepared,
-			&made,
-			&until,
-		)
-		.await
-		{
+		match apply_together(client, bytes, &mut self.prepared, &made, &until).await {
 			Ok(()) => Ok(true),
 			Err(e) => {
 				tracing::info!(target = %self.target, error = %said(&e), "the batch was not taken as one; its transactions go one by one");
@@ -254,6 +250,10 @@ async fn dialed(
 }
 
 impl Destination for Cluster {
+	fn steps(&self) -> Steps {
+		self.progress.steps.clone()
+	}
+
 	fn given_up(&mut self) {
 		self.client = None;
 	}
@@ -299,15 +299,11 @@ impl Destination for Cluster {
 				made.extend(some);
 				of.resize(made.len(), e);
 			}
+			let bytes = transaction.iter().map(Event::weight).sum();
+			self.progress.steps.within(Turns::time(bytes));
 			let until = self.until(batch_id).await?;
 			let client = self.client().await?;
-			let result = apply(
-				client,
-				transaction.iter().map(Event::weight).sum(),
-				&made,
-				&until,
-			)
-			.await;
+			let result = apply(client, bytes, &made, &until).await;
 			if let Err((at, e)) = result {
 				self.client = None;
 				self.clock = None;

@@ -39,6 +39,7 @@ pub mod rabbitmq;
 pub mod settings;
 pub mod source_link;
 pub mod sqs;
+pub mod steps;
 pub mod supervisor;
 pub mod webhook;
 

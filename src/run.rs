@@ -663,6 +663,7 @@ pub async fn run(cfg: CoreConfig) -> Result<(), String> {
 		sources,
 		status: board,
 		restarts: restarts.clone(),
+		heard: crate::heard::Heard::new(std::time::Instant::now()),
 	});
 	let address = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.api_port));
 	let listener = tokio::net::TcpListener::bind(address)

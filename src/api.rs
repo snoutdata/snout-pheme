@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -17,6 +17,7 @@ use sha2::Sha256;
 use tokio::io::AsyncReadExt;
 
 use crate::api_types::{Ack, ChildStatus, PipelineStatus, SetAside, SourceEvents, Status};
+use crate::heard::Heard;
 use crate::restarts::{self, Restarts};
 use crate::serve::Connector;
 use crate::source::{self, SourceSlot};
@@ -29,6 +30,7 @@ pub struct Api {
 	pub sources: HashMap<String, SourceSlot>,
 	pub status: Arc<status::Board>,
 	pub restarts: Arc<Restarts>,
+	pub heard: Heard,
 }
 
 type Shared = Arc<Api>;
@@ -77,6 +79,7 @@ macro_rules! guard {
 				"this connector's bearer token is needed",
 			);
 		}
+		$api.heard.from(&$id, Instant::now());
 	};
 }
 
@@ -109,7 +112,10 @@ async fn batch(
 	}
 	let max = q.max.unwrap_or(c.cfg.max_batch as usize);
 	let wait = Duration::from_millis(q.wait_ms.unwrap_or(20_000).min(60_000));
-	match c.batch(max, wait).await {
+	let given = c.batch(max, wait).await;
+	// It was there for all of the wait.
+	api.heard.from(&id, Instant::now());
+	match given {
 		Ok(Some(Given::Memory(b))) => Json(&*b).into_response(),
 		Ok(Some(Given::Disk(kept))) => match from_disk(kept).await {
 			Ok(response) => response,
@@ -233,6 +239,12 @@ async fn child_status(
 	error(StatusCode::NOT_FOUND, format!("no connector {id}"))
 }
 
+/// Its work is under way and takes a while (`connect/steps.rs`): being heard is all there is to it.
+async fn alive(State(api): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+	guard!(api, headers, id);
+	StatusCode::NO_CONTENT.into_response()
+}
+
 /// When the connector's processes before this one ended, in seconds since 1970.
 async fn ended(
 	State(api): State<Shared>,
@@ -297,6 +309,7 @@ async fn status_all(State(api): State<Shared>, headers: HeaderMap) -> Response {
 			p.connectors.push(c.status().await);
 		}
 	}
+	api.heard.tell(&mut pipelines, Instant::now());
 	api.restarts.tell(&mut pipelines, restarts::seconds());
 	let (used, budget) = api.status.local().await;
 	Json(Status {
@@ -318,6 +331,7 @@ pub fn router(api: Arc<Api>) -> axum::Router {
 		.route("/v1/connectors/{id}/set-aside", post(set_aside))
 		.route("/v1/connectors/{id}/still", post(still))
 		.route("/v1/connectors/{id}/ended", post(ended))
+		.route("/v1/connectors/{id}/alive", post(alive))
 		.route("/v1/connectors/{id}/status", post(child_status))
 		// A push may carry rows far past axum's 2 MB default (a MySQL longblob): one row too big for the
 		// default would stop the source for good.

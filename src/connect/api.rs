@@ -144,6 +144,12 @@ impl CoreClient {
 			.await
 	}
 
+	/// Its work is under way (`steps.rs`).
+	pub async fn alive(&self, connector: &str) -> Result<(), CoreError> {
+		self.post(&format!("/v1/connectors/{connector}/alive"), &())
+			.await
+	}
+
 	/// A source's own connection to the core.
 	pub async fn link(&self, source: &str) -> Result<SourceLink, String> {
 		SourceLink::open(self.port, &self.token, source).await
