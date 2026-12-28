@@ -2,14 +2,15 @@
 # Pheme started from a settings file, end to end on this machine: MySQL 8.0 with a certificate from an authority made
 # here, Postgres 19 as the project, owned by a login that is no superuser, and Pheme as a debug build. Triggers in MySQL journal every change, triggers in Postgres every
 # change that arrives, and the two journals are compared, change by change, with the final rows.
-#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points remove]
+#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points remove latin1 skip]
 # PHEME_ROUTER=<a snout-lepis image>: the program reaches Postgres through that router over TLS, its certificate checked, as it
 # does a project; a router restarts in the middle too.
+# PHEME_BIN=<another debug build>: to see that a build with a fault in it does not pass.
 # Containers pheme-private-<pid>-*, removed after. Without a router the program's Postgres connection has no TLS (a debug build's switch).
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; stack="$(cd "$here/.." && pwd)"
 . "$stack/scripts/absent.sh"
-steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points remove); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
+steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points remove latin1 skip); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
 run="pheme-private-$$"; work="$(mktemp -d "${TMPDIR:-/tmp}/pheme-private.XXXXXX")"; pheme=; first=; far=
 export PHEME_TEST_PRIVATE_DESTINATIONS=1
 cleanup() {
@@ -37,7 +38,7 @@ door() {
 pg_ready() { for _ in $(seq 60); do docker exec "$run-pg" pg_isready -q -h 127.0.0.1 -U postgres && return 0; sleep 0.5; done; fail "Postgres did not start"; }
 
 (cd "$stack" && cargo build -q -p snout-pheme --bin snout-pheme)
-bin="${CARGO_TARGET_DIR:-$stack/target}/debug/snout-pheme"
+bin="${PHEME_BIN:-${CARGO_TARGET_DIR:-$stack/target}/debug/snout-pheme}"
 
 mkdir "$work/tls"
 (
@@ -106,15 +107,17 @@ grant select, insert, update, delete, truncate on orders to copy;
 create schema pheme;
 grant usage, create on schema pheme to copy;
 SQL
-# settings <name> <host> <ca, or empty> <table,table>
+# settings <name> <host> <ca, or empty> <table,table>; SKIP is its skip_columns, as JSON
 settings() {
 	python3 - "$work" "$my_port" "$pg_port" "$@" <<'PY'
-import json, sys
+import json, os, sys
 work, my, pg, name, host, ca, table = sys.argv[1:]
 s = {"kind": "mysql", "host": host, "port": int(my), "database": "shop", "tables": table.split(","), "server_id": 88001 + sum(map(ord, name)),
 	"username": "pheme", "password_file": work + "/my.pw"}
 if ca:
 	s["ca_file"] = ca
+if os.environ.get("SKIP"):
+	s["skip_columns"] = json.loads(os.environ["SKIP"])
 d = {"kind": "cluster", "target_url_public": f"postgres://127.0.0.1:{pg}/postgres", "username": "copy", "password_file": work + "/pg.pw", "schema_map": {"shop": "public"}}
 json.dump({"name": name, "source": s, "destination": d}, open(f"{work}/{name}.json", "w"))
 PY
@@ -519,6 +522,75 @@ SQL
 		pg -c "drop schema pheme cascade" -c "drop owned by copy" -c "drop role copy"
 		[ "$(pg -c "select count(*) from t0")" = 1 ] || fail "the rows went with the login"
 		echo "the owner removed the login and the schema; the rows stay"
+		;;
+	latin1)
+		# Every byte of latin1 but NUL, in the copy (from 0) and in the binlog (from 1000), and a latin1 key over several
+		# pages. What MySQL itself makes of each, as UTF-8 bytes, has to be what the project has.
+		my <<-'SQL'
+			create table old (id int primary key, a varchar(20) character set latin1, b text character set latin1, c char(4) character set latin1, yes char(1) character set latin1,
+				kind enum('café', 'x') character set latin1, u varchar(20) character set utf8mb4);
+			create table byname (name varchar(30) character set latin1 primary key, n int);
+			delimiter //
+			create procedure bytes(in start int) begin
+				declare i int default 1;
+				while i < 256 do
+					insert into old values (start + i, concat('a', char(i using latin1), 'z'), repeat(char(i using latin1), 300), concat(char(i using latin1), 'z'), if(i % 2, 'Y', 'n'), 1 + i % 2, '日本é');
+					set i = i + 1;
+				end while; end//
+		SQL
+		my -e "set cte_max_recursion_depth = 9999; call bytes(0);
+			insert into byname with recursive g(i) as (select 1 union all select i + 1 from g where i < 3500) select concat(char(128 + i % 128 using latin1), i), i from g"
+		pg -c "create table old (id int primary key, a text, b text, c text, yes boolean, kind text, u text); create table byname (name text primary key, n int)"; grants old byname
+		texts() { # the two sides agree, and have <n> rows of old
+			local i
+			for i in $(seq 60); do
+				my -e "select id, hex(convert(a using utf8mb4)), hex(convert(b using utf8mb4)), hex(convert(c using utf8mb4)), if(yes = 'Y', 't', 'f'), hex(convert(kind using utf8mb4)), hex(u) from old order by id" | tr '\t' '|' >"$work/old.my"
+				pg -c "select id, upper(encode(convert_to(a, 'UTF8'), 'hex')), upper(encode(convert_to(b, 'UTF8'), 'hex')), upper(encode(convert_to(c, 'UTF8'), 'hex')), yes, upper(encode(convert_to(kind, 'UTF8'), 'hex')), upper(encode(convert_to(u, 'UTF8'), 'hex')) from old order by id" >"$work/old.pg"
+				my -e "select n, hex(convert(name using utf8mb4)) from byname order by n" | tr '\t' '|' >"$work/byname.my"
+				pg -c "select n, upper(encode(convert_to(name, 'UTF8'), 'hex')) from byname order by n" >"$work/byname.pg"
+				cmp -s "$work/old.my" "$work/old.pg" && cmp -s "$work/byname.my" "$work/byname.pg" && break
+				sleep 0.5
+			done
+			{ diff "$work/old.my" "$work/old.pg" | cut -c1-120 | head -4; diff "$work/byname.my" "$work/byname.pg" | head -4; } || true
+			[ "$i" -lt 60 ] || fail "the texts are not the same on both sides"
+			[ "$(wc -l <"$work/old.pg" | tr -d ' ')" = "$1" ] || fail "not $1 rows of old"
+		}
+		settings latin localhost "$ca" old,byname
+		start latin; says latin 'first copy done'; texts 255
+		my -e "call bytes(1000); update byname set name = concat('é', n) where n % 7 = 0; delete from byname where n % 11 = 0"; texts 510
+		# Written in latin1 and read after the table is utf8mb4: only the binlog says which is which.
+		stop; free latin
+		# (MySQL refuses CONVERT TO for a latin1 enum with an accent in a label, so that one stays.)
+		my -e "call bytes(2000); alter table old modify a varchar(20) character set utf8mb4, modify b text character set utf8mb4, modify c char(4) character set utf8mb4; call bytes(3000);
+			update byname set name = concat('ü', n) where n % 5 = 0; alter table byname convert to character set utf8mb4 collate utf8mb4_bin; update byname set name = concat('ñ', n) where n % 13 = 0"
+		start latin; texts 1020; stop
+		echo "every latin1 character arrived as MySQL reads it, by the copy, by the binlog and across a conversion; Y and n as booleans"
+		;;
+	skip)
+		my -e "create table users (id int primary key, name varchar(20), secret varchar(60) not null, big longtext); insert into users values (1, 'ana', 'S3CRET-one', repeat('B1G', 9000)), (2, 'bia', 'S3CRET-two', null)"
+		pg -c "create table users (id int primary key, name text)"; grants users
+		people() {
+			local i
+			for i in $(seq 60); do [ "$(my -e 'select id, name from users order by id' | tr '\t' '|')" = "$(pg -c 'select id, name from users order by id')" ] && return 0; sleep 0.5; done
+			fail "users is not the same on both sides"
+		}
+		SKIP='{"users":["id"]}' settings keyless localhost "$ca" users
+		start keyless; says keyless 'which is in the key that says which row changed'; stop
+		SKIP='{"users":["secret","big"]}' settings less localhost "$ca" users
+		start less; says less 'first copy done'; people
+		my -e "insert into users values (3, 'caio', 'S3CRET-three', repeat('B1G', 9000)); update users set secret = 'S3CRET-four' where id = 1; update users set name = 'bea' where id = 2; delete from users where id = 1"; people
+		# Renamed, it must not come along under its new name.
+		my -e "alter table users rename column secret to pw; insert into users values (4, 'duda', 'S3CRET-five', null)"
+		says less 'skip_columns leaves out users.secret'; stop; free less
+		[ "$(count users)" = 2 ] || fail "a row went on while a column left out had another name"
+		SKIP='{"users":["pw","big"]}' settings less localhost "$ca" users
+		start less; people; my -e "insert into users values (5, 'eva', 'S3CRET-six', null)"; people; stop; free less
+		SKIP='{"users":["big"]}' settings less localhost "$ca" users
+		start less; says less 'users.pw was left out by skip_columns'; stop
+		! grep -l 'S3CRET\|B1GB1G' "$work"/*.log || fail "a value left out is in a log"
+		[ "$(pg -c "select count(*) from pheme.place where position::text ~ 'S3CRET|B1GB1G'")" = 0 ] || fail "a value left out is in the place"
+		[ "$(pg -c "select count(*) from pheme.place where source = 'less'")" = 1 ] || fail "no place to look in"
+		echo "left out in the copy, in the changes and after a rename; refused for a key, and not brought back without a new copy"
 		;;
 	*) fail "unknown step $s" ;;
 	esac

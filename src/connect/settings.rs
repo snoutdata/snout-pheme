@@ -53,6 +53,9 @@ pub struct MySql {
 	/// `stop` (the default) or `null`.
 	#[serde(default = "zero_dates")]
 	pub zero_dates: String,
+	/// By table, the columns to leave out: `{"users": ["password"]}`.
+	#[serde(default)]
+	pub skip_columns: BTreeMap<String, Vec<String>>,
 	pub username: String,
 	pub password_file: PathBuf,
 	/// The authority that signed MySQL's certificate, as PEM; without it, the public ones.
@@ -133,7 +136,7 @@ pub async fn run(settings: Settings) -> Result<(), String> {
 	let spec: ConnectorSpec = serde_json::from_value(json!({
 		"id": settings.name, "kind": "mysql", "role": "source", "pipeline": settings.name,
 		"settings": { "host": mysql.host, "port": mysql.port, "database": mysql.database, "tables": mysql.tables,
-			"server_id": mysql.server_id, "zero_dates": mysql.zero_dates },
+			"server_id": mysql.server_id, "zero_dates": mysql.zero_dates, "skip_columns": mysql.skip_columns },
 		"secret": { "username": mysql.username, "password": password(&mysql.password_file)? },
 	}))
 	.map_err(|e| e.to_string())?;

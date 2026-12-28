@@ -166,7 +166,10 @@ It says how far behind each server and each destination is, and why one is waiti
 | `sqs` | `queue_url`, `region`, `role_arn`, `external_id`, `fifo` | none: it assumes the role |
 | `rabbitmq` | `url_public`, `exchange`, `routing_key` | `username` and `password`, or `uri` |
 | `cluster` (a Postgres database) | `target_url_public`, `schema_map` | `username`, `password` |
-| `mysql` (a source) | `host`, `port`, `database`, `tables`, `server_id`, `tls`, `zero_dates`, `ca_certificate` | `username`, `password` |
+| `mysql` (a source) | `host`, `port`, `database`, `tables`, `server_id`, `tls`, `zero_dates`, `skip_columns`, `ca_certificate` | `username`, `password` |
+
+A `mysql` source reads text in `utf8mb4`, `utf8mb3`, `ascii` and `latin1`, which MySQL takes as Windows-1252. `skip_columns` names,
+by table, columns that are never read: `{"users": ["password"]}`. A column of the table's key cannot be left out.
 
 - **A webhook** gets `POST {"events": [...]}` with the header `Pheme-Signature: t=<unix time>,v1=<signature>`.
   The signature is the hex HMAC-SHA256 of `<t>.<body>` with the signing secret. Any answer outside 200 to

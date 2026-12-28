@@ -12,6 +12,7 @@
 //! | HTTP webhook, SQS, RabbitMQ, a cluster (Postgres through the router) | `webhook.rs`, `sqs.rs`, `rabbitmq.rs`, `cluster.rs` |
 //! | what may be sent at the same time, and what is a barrier | `order.rs` |
 //! | MySQL source: the first copy and the binlog, its statements, its values | `mysql.rs`, `mysql_statement.rs`, `mysql_value.rs` |
+//! | the character set a text in the binlog was written in | `charset.rs` |
 //! | a source and a destination from a settings file, with no core: its one private address | `settings.rs` |
 //! | where a source's changes go and its place comes from: the core, or the target itself | `home.rs` |
 //! | foreign keys that change rows by themselves: the source's against the target's | `foreign.rs` |
@@ -21,6 +22,7 @@
 pub mod address;
 pub mod api;
 pub mod authority;
+pub mod charset;
 pub mod child;
 pub mod cluster;
 pub mod deliver;

@@ -45,6 +45,7 @@ use serde_json::{Map, Value as Json};
 use crate::api_types::{ChildState, ConnectorSpec, SourceEvents};
 use crate::connect::address;
 use crate::connect::authority;
+use crate::connect::charset;
 use crate::connect::deliver::Backoff;
 use crate::connect::foreign::{Foreign, ForeignKey, Rule, same_keys};
 use crate::connect::home::{Home, Link};
@@ -104,6 +105,9 @@ struct Settings {
 	tls: Option<String>,
 	#[serde(default)]
 	zero_dates: ZeroDates,
+	/// By table, the columns that are never read: not in a copy, and passed over in the binlog's rows.
+	#[serde(default)]
+	skip_columns: BTreeMap<String, Vec<String>>,
 	/// The authority that signed the server's certificate, as PEM, trusted in place of those trusted without it
 	/// (`authority.rs`).
 	#[serde(default)]
@@ -833,6 +837,24 @@ impl MySqlSource {
 				*t = name.to_string();
 			}
 		}
+		settings.skip_columns = std::mem::take(&mut settings.skip_columns)
+			.into_iter()
+			.map(|(t, columns)| {
+				(
+					t.strip_prefix(&prefix).map(str::to_string).unwrap_or(t),
+					columns,
+				)
+			})
+			.collect();
+		if let Some(t) = settings
+			.skip_columns
+			.keys()
+			.find(|t| !settings.tables.contains(t))
+		{
+			return Err(format!(
+				"skip_columns names the table {t}, which is not in tables"
+			));
+		}
 		Ok(MySqlSource {
 			node: format!("src:{}", spec.id),
 			id: spec.id.clone(),
@@ -960,6 +982,14 @@ impl MySqlSource {
 			_ => self.server = Some(server),
 		}
 		Ok(conn)
+	}
+
+	/// Whether the settings leave this column out.
+	fn skips(&self, table: &str, column: &str) -> bool {
+		self.settings
+			.skip_columns
+			.get(table)
+			.is_some_and(|columns| columns.iter().any(|c| same_name(c, column)))
 	}
 
 	/// The listed table a binlog name means.
@@ -1130,7 +1160,18 @@ impl MySqlSource {
 				.columns
 				.insert(pair);
 		}
-		Ok(keys.into_values().filter(ForeignKey::acts).collect())
+		let keys: Vec<ForeignKey> = keys.into_values().filter(ForeignKey::acts).collect();
+		for k in &keys {
+			for (from, to) in &k.columns {
+				if self.skips(&k.child, from) || self.skips(&k.parent, to) {
+					return Err(Stop::Stopped(format!(
+						"skip_columns leaves out a column of the foreign key {} ({}.{from} to {}.{to}), which changes rows by itself, so the project needs both. Take it out of skip_columns",
+						k.name, k.child, k.parent
+					)));
+				}
+			}
+		}
+		Ok(keys)
 	}
 
 	fn same_server(&self, p: &BinlogPosition) -> Result<(), Stop> {
@@ -1179,18 +1220,19 @@ impl MySqlSource {
 		}
 		let mut columns = Vec::with_capacity(rows.len());
 		for (column, data_type, column_type, charset) in rows {
-			if let Some(cs) = charset.filter(|cs| {
-				!matches!(
-					cs.as_str(),
-					"utf8mb4" | "utf8mb3" | "utf8" | "ascii" | "binary"
-				)
-			}) {
+			let data_type = data_type.to_lowercase();
+			let skipped = self.skips(name, &column);
+			// An enum and a set are numbers of their labels, which MySQL gives in UTF-8.
+			let charset =
+				charset.filter(|_| !skipped && !matches!(data_type.as_str(), "enum" | "set"));
+			if let Some(cs) = charset.as_deref().filter(|cs| !charset::is_read(cs)) {
 				return Err(Stop::Stopped(format!(
-					"{database}.{name}.{column} is in the character set {cs}; Pheme carries UTF-8 text, so convert the column to utf8mb4"
+					"{database}.{name}.{column} is in the character set {cs}; Pheme reads utf8mb4, utf8mb3, ascii and latin1. Convert the column to utf8mb4, or leave it out with skip_columns"
 				)));
 			}
-			let data_type = data_type.to_lowercase();
 			columns.push(Column {
+				latin1: charset.as_deref() == Some("latin1"),
+				skipped,
 				name: column,
 				// An enum's and a set's labels are values: their case stays.
 				column_type: if matches!(data_type.as_str(), "enum" | "set") {
@@ -1200,6 +1242,26 @@ impl MySqlSource {
 				},
 				data_type,
 			});
+		}
+		if let Some(missing) = self.settings.skip_columns.get(name).and_then(|skip| {
+			skip.iter()
+				.find(|s| !columns.iter().any(|c| same_name(&c.name, s)))
+		}) {
+			return Err(Stop::Stopped(format!(
+				"skip_columns leaves out {name}.{missing}, and {database}.{name} has no such column. If it was renamed, give its name of now; if it was dropped, take it out of skip_columns"
+			)));
+		}
+		if let Some(c) = columns.iter().find(|c| c.latin1) {
+			// Each change then says what its text was written in; without it a text could be read wrong.
+			let said: Option<(String, String)> = conn
+				.query_first("show global variables like 'binlog_row_metadata'")
+				.await?;
+			if said.is_none_or(|(_, how)| how.eq_ignore_ascii_case("NO_LOG")) {
+				return Err(Stop::Stopped(format!(
+					"{database}.{name}.{} is latin1, and this server does not write in its binlog which character set a text is in (binlog_row_metadata, from MySQL 8.0). Convert the column to utf8mb4, or leave it out with skip_columns",
+					c.name
+				)));
+			}
 		}
 		// Without `expression`, which MySQL before 8.0 and MariaDB do not have: such a part has no column.
 		let parts: Vec<IndexRow> = conn
@@ -1220,6 +1282,12 @@ impl MySqlSource {
 			.collect();
 		let (key, unique) = key_of(&format!("{database}.{name}"), &columns, &parts, before)
 			.map_err(Stop::Stopped)?;
+		if let Some(&i) = key.iter().find(|&&i| columns[i].skipped) {
+			return Err(Stop::Stopped(format!(
+				"skip_columns leaves out {name}.{}, which is in the key that says which row changed. Take it out of skip_columns",
+				columns[i].name
+			)));
+		}
 		// Started from a settings file it sees the target, and has it make the same changes (`foreign.rs`).
 		if matches!(self.home, Home::Place(_)) {
 			return Ok(Table {
@@ -1452,9 +1520,11 @@ impl MySqlSource {
 			let list: Vec<String> = table
 				.columns
 				.iter()
+				.filter(|c| !c.skipped)
 				.map(|c| quote(&c.name))
 				.chain(page_key(table).0)
 				.collect();
+			let read = list.len() - table.key.len();
 			let ordered: Vec<String> = table.key_names().into_iter().map(quote).collect();
 			let whole = format!("{db}.{}", quote(name));
 			let from = format!("select {} from {whole}", list.join(", "));
@@ -1484,7 +1554,7 @@ impl MySqlSource {
 						};
 						count += 1;
 						let mut values = row.unwrap();
-						last = Some(values.split_off(table.columns.len()));
+						last = Some(values.split_off(read));
 						if !skipped && passed_over(name, sent) {
 							skipped = true;
 							continue;
@@ -2444,7 +2514,7 @@ fn resume(p: BinlogPosition, now: BTreeMap<String, Table>) -> Result<BinlogPosit
 	let mut tables = BTreeMap::new();
 	for (name, today) in now {
 		let table = match p.tables.get(&name) {
-			Some(then) => then.clone(),
+			Some(then) => left_out(&name, then, &today, p.copying)?,
 			// An unfinished copy reads every table again, a new one with them.
 			None if p.copying => today,
 			None => {
@@ -2457,6 +2527,25 @@ fn resume(p: BinlogPosition, now: BTreeMap<String, Table>) -> Result<BinlogPosit
 		tables.insert(name, table);
 	}
 	Ok(BinlogPosition { tables, ..p })
+}
+
+/// The columns a table had, with what the settings leave out now. A column that was left out has no values in the
+/// project, so carrying it needs the rows copied again; `copying` is a copy that reads them again anyway.
+fn left_out(name: &str, then: &Table, today: &Table, copying: bool) -> Result<Table, Stop> {
+	let mut table = then.clone();
+	for c in &mut table.columns {
+		let Some(now) = today.columns.iter().find(|t| same_name(&t.name, &c.name)) else {
+			continue;
+		};
+		if c.skipped && !now.skipped && !copying {
+			return Err(Stop::Stopped(format!(
+				"{name}.{} was left out by skip_columns when the rows were copied, so the project does not have its values. Put it back in skip_columns, or make a new first copy",
+				c.name
+			)));
+		}
+		c.skipped = now.skipped;
+	}
+	Ok(table)
 }
 
 fn here_table<'a>(here: &'a BinlogPosition, name: &str) -> Result<&'a Table, Stop> {
@@ -2736,7 +2825,8 @@ impl MySqlSource {
 		nulled: &mut Counts,
 	) -> Result<Map<String, Json>, Misfit> {
 		let mut out = Map::new();
-		for (i, (column, value)) in table.columns.iter().zip(values).enumerate() {
+		let read = table.columns.iter().enumerate().filter(|(_, c)| !c.skipped);
+		for ((i, column), value) in read.zip(values) {
 			let value = to_json(name, column, value);
 			let value = value_or_null(value, self.settings.zero_dates, name, table, i, nulled)?;
 			out.insert(column.name.clone(), value);
@@ -2753,18 +2843,26 @@ impl MySqlSource {
 		nulled: &mut Counts,
 	) -> Result<Map<String, Json>, Misfit> {
 		let mut out = Map::new();
+		let written = row.columns();
 		for (i, column) in table.columns.iter().enumerate() {
+			if column.skipped {
+				continue;
+			}
 			let value = row.take(i).ok_or_else(|| Misfit {
 				text: format!("{name}.{}: not in the binlog's row", column.name),
 				zero: false,
 			})?;
-			let value = binlog_to_json(name, column, value);
+			let collation = written.get(i).map_or(0, |c| c.character_set());
+			let value = binlog_to_json(name, column, value, collation);
 			let value = value_or_null(value, self.settings.zero_dates, name, table, i, nulled)?;
 			out.insert(column.name.clone(), value);
 		}
 		Ok(out)
 	}
 }
+
+#[cfg(test)]
+mod skip_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2819,6 +2917,7 @@ mod tests {
 				name: "id".into(),
 				data_type: "int".into(),
 				column_type: "int".into(),
+				..Column::default()
 			}],
 			key: vec![0],
 			unique: None,
@@ -2855,7 +2954,7 @@ mod tests {
 		assert_eq!(e.position(), Some(Position::new((123u64 << 32) | 4567, 2)));
 	}
 
-	fn source(zero_dates: &str) -> MySqlSource {
+	pub(super) fn source(zero_dates: &str) -> MySqlSource {
 		MySqlSource {
 			id: "c_src1".into(),
 			node: "src:c_src1".into(),
@@ -2888,10 +2987,11 @@ mod tests {
 			name: name.into(),
 			data_type: data_type.into(),
 			column_type: data_type.into(),
+			..Column::default()
 		}
 	}
 
-	fn table(columns: &[(&str, &str)]) -> Table {
+	pub(super) fn table(columns: &[(&str, &str)]) -> Table {
 		Table {
 			columns: columns.iter().map(|(n, t)| column(n, t)).collect(),
 			key: vec![0],

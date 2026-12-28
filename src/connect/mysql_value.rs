@@ -12,17 +12,33 @@ use mysql_async::consts::ColumnType;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
+use crate::connect::charset::{self, Charset};
+
 /// One column of a source table, from `information_schema.columns`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Column {
 	pub name: String,
 	/// `data_type`, lower case: `int`, `varchar`, `datetime`, …
 	pub data_type: String,
 	/// `column_type`: `int(10) unsigned`, `enum('a','b')`, `bit(8)`, …
 	pub column_type: String,
+	/// Its text is latin1 at the source today. What a change in the binlog was written in is said there.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub latin1: bool,
+	/// Left out by the settings (`skip_columns`): never read in a copy, and passed over in the binlog's rows.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub skipped: bool,
 }
 
 impl Column {
+	/// Whether its values are text in a character set. An enum's and a set's are numbers of their labels.
+	fn is_text(&self) -> bool {
+		matches!(
+			self.data_type.as_str(),
+			"char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
+		)
+	}
+
 	/// An enum's or a set's labels, in order.
 	pub fn labels(&self) -> Vec<String> {
 		let Some(start) = self.column_type.find('(') else {
@@ -298,8 +314,13 @@ fn bit_string(bytes: &[u8], n: usize) -> String {
 
 /// The value of `column` from a binlog row. Some types are written there in a form of their own: a set
 /// as its bits, the year 0000 as 1900, `binary(n)` without its last zero bytes, JSON in MySQL's own
-/// encoding. Each comes out as the first copy reads it.
-pub fn binlog_to_json(table: &str, column: &Column, value: BinlogValue) -> Result<Json, Misfit> {
+/// encoding. Each comes out as the first copy reads it. `collation` is the number the binlog gives the column.
+pub fn binlog_to_json(
+	table: &str,
+	column: &Column,
+	value: BinlogValue,
+	collation: u16,
+) -> Result<Json, Misfit> {
 	let value = match value {
 		BinlogValue::Value(v) => v,
 		BinlogValue::Jsonb(j) => {
@@ -317,6 +338,28 @@ pub fn binlog_to_json(table: &str, column: &Column, value: BinlogValue) -> Resul
 		}
 	};
 	let value = match (column.data_type.as_str(), value) {
+		(_, Value::Bytes(bytes)) if column.is_text() => {
+			Value::Bytes(match charset::of_collation(collation) {
+				Charset::Latin1 => charset::latin1_to_utf8(bytes),
+				Charset::Unsaid if column.latin1 && !bytes.is_ascii() => {
+					return Err(misfit(
+						table,
+						column,
+						"the binlog does not say which character set this text was written in (binlog_row_metadata)",
+					));
+				}
+				Charset::Utf8 | Charset::Unsaid => bytes,
+				Charset::Other => {
+					return Err(misfit(
+						table,
+						column,
+						&format!(
+							"a text written in a character set Pheme does not read (MySQL's collation {collation})"
+						),
+					));
+				}
+			})
+		}
 		("set", Value::Bytes(bits)) => Value::UInt(
 			bits.iter()
 				.take(8)
@@ -426,6 +469,9 @@ fn packed_time(packed: i64) -> String {
 }
 
 #[cfg(test)]
+mod text_tests;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -434,6 +480,7 @@ mod tests {
 			name: name.into(),
 			data_type: data_type.into(),
 			column_type: column_type.into(),
+			..Column::default()
 		}
 	}
 
@@ -470,7 +517,7 @@ mod tests {
 	/// The binlog's own forms of what the first copy reads as text.
 	#[test]
 	fn binlog_forms() {
-		let bin = |c: &Column, v: Value| binlog_to_json("t", c, BinlogValue::Value(v));
+		let bin = |c: &Column, v: Value| binlog_to_json("t", c, BinlogValue::Value(v), 255);
 		let set = col("s", "set", "set('x','y','z')");
 		assert_eq!(
 			bin(&set, Value::Bytes(vec![0b101])),
