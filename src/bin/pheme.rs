@@ -11,6 +11,8 @@
 //!
 //! - `snout-pheme <settings.json>`: the source and the destination in the file, with no core and no stored log
 //!   (`connect/settings.rs`); of the environment only `PHEME_LOG` is read;
+//! - `snout-pheme check <settings.json>`: everything that would stop that copy, on both sides, in one list on stdout.
+//!   Nothing is copied or changed. It ends with 0 when the copy can start, 1 when not, 2 when it could not look;
 //! - `snout-pheme write-credentials`: the host's refresher, the S3 credentials JSON on stdin,
 //!   written whole to `PHEME_AWS_CREDENTIALS_FILE` (the image has no shell to do it with).
 
@@ -101,6 +103,13 @@ fn main() {
 				std::process::exit(1);
 			}
 		}
+		Some("check") => match args.get(1) {
+			Some(file) => run("PHEME_LOG", check(Path::new(file))),
+			None => {
+				eprintln!("check what? Give the settings file: snout-pheme check <settings.json>");
+				std::process::exit(2);
+			}
+		},
 		Some(other) if other.starts_with('-') => {
 			eprintln!("unknown argument {other}; run with a settings file, or with none");
 			std::process::exit(2);
@@ -153,6 +162,23 @@ async fn from_file(path: &Path) {
 	};
 	if let Err(e) = result {
 		failed(&e, 2);
+	}
+}
+
+async fn check(path: &Path) {
+	let checked = match Settings::read(path) {
+		Ok(settings) => settings::check(settings).await,
+		Err(e) => Err(e),
+	};
+	match checked {
+		Ok(checked) => {
+			print!("{}", checked.text());
+			std::process::exit(i32::from(!checked.passed()));
+		}
+		Err(e) => {
+			println!("Could not check: {e}");
+			std::process::exit(2);
+		}
 	}
 }
 

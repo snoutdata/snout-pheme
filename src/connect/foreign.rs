@@ -109,6 +109,22 @@ pub fn check(
 	schema: &str,
 	copying: bool,
 ) -> Result<Foreign, String> {
+	let (known, problems) = look(tables, source, target, schema, copying);
+	match problems.into_iter().next() {
+		Some(first) => Err(first),
+		None => Ok(known),
+	}
+}
+
+/// The same, with every reason there is.
+pub fn look(
+	tables: &[String],
+	source: &[ForeignKey],
+	target: &[ForeignKey],
+	schema: &str,
+	copying: bool,
+) -> (Foreign, Vec<String>) {
+	let mut problems = Vec::new();
 	let copied = |t: &String| tables.contains(t);
 	let acting: Vec<&ForeignKey> = source.iter().filter(|k| k.acts()).collect();
 	for key in &acting {
@@ -121,29 +137,37 @@ pub fn check(
 		let why =
 			"MySQL changes its rows with their parent's and does not write that to the binlog";
 		if !copied(parent) {
-			return Err(format!(
+			problems.push(format!(
 				"{child} has the foreign key {name} to {parent}: {why}, so {parent} has to be copied too. Add {parent} to the tables, or take {child} out, and start this program again"
 			));
+			continue;
 		}
 		if child == parent {
-			return Err(format!(
+			problems.push(format!(
 				"{child} has the foreign key {name} to itself: {why}, and this program cannot copy such a table yet. Take {child} out, and start this program again"
 			));
+			continue;
 		}
 		if !target.iter().any(|t| t.same(key)) {
-			return Err(format!(
+			problems.push(format!(
 				"{child} has the foreign key {name} to {parent}: {why}. The project's tables need the same key, to make the same changes by themselves. Start this program again once this has run in the project: {}",
 				key.sql(schema)
 			));
+			continue;
 		}
 	}
 	// One the source has not would change rows the source kept.
-	if let Some(key) = target
+	for key in target
 		.iter()
 		.filter(|k| k.acts() && copied(&k.child) && copied(&k.parent))
-		.find(|k| !acting.iter().any(|s| s.same(k)))
-	{
-		return Err(format!(
+		.filter(|k| {
+			// With the source's key on the same columns, the rule that differs was told above.
+			let on = |s: &ForeignKey| {
+				s.child == k.child && s.parent == k.parent && s.columns == k.columns
+			};
+			!acting.iter().any(|s| on(s))
+		}) {
+		problems.push(format!(
 			"in the project, {} has the foreign key {} to {} (on delete {}, on update {}), which MySQL's table has not: it would change rows that MySQL keeps. Make the two the same, and start this program again",
 			key.child,
 			key.name,
@@ -156,10 +180,8 @@ pub fn check(
 		.iter()
 		.filter(|k| copied(&k.child) && copied(&k.parent))
 		.collect();
-	if let Some(own) = between.iter().find(|k| k.child == k.parent)
-		&& copying
-	{
-		return Err(format!(
+	for own in between.iter().filter(|k| copying && k.child == k.parent) {
+		problems.push(format!(
 			"in the project, {} has the foreign key {} to itself, so its rows cannot be copied in the order of their key. Drop it there, start this program again, and add it once the first copy is done",
 			own.child, own.name
 		));
@@ -176,17 +198,16 @@ pub fn check(
 	let tied = match parents_first(&ties, &between) {
 		Some(order) => order,
 		None if copying => {
-			return Err(
+			problems.push(
 				"the foreign keys between the project's tables go round in a circle, so no table can be copied before the ones it points to. Drop one that changes no rows there, start this program again, and add it once the first copy is done; or take one of the tables out"
 					.to_string(),
 			);
+			ties
 		}
 		None => ties,
 	};
-	Ok(Foreign {
-		keys: acting.into_iter().cloned().collect(),
-		tied,
-	})
+	let keys = acting.into_iter().cloned().collect();
+	(Foreign { keys, tied }, problems)
 }
 
 /// The tables by name, but each after its parents; `None` for a circle.

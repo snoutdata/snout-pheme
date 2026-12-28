@@ -30,7 +30,7 @@
 //! checked at each connection (`address.rs`), which goes to the address checked, the certificate still
 //! verified against the host's name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -47,7 +47,7 @@ use crate::connect::address;
 use crate::connect::authority;
 use crate::connect::charset;
 use crate::connect::deliver::Backoff;
-use crate::connect::foreign::{Foreign, ForeignKey, Rule, same_keys};
+use crate::connect::foreign::{self, Foreign, ForeignKey, Rule, same_keys};
 use crate::connect::home::{Home, Link};
 use crate::connect::mysql_statement::{self, Change, Statement, Step, Where};
 use crate::connect::mysql_value::{Column, Misfit, binlog_to_json, to_json};
@@ -797,6 +797,16 @@ struct Page {
 	nulled: Counts,
 }
 
+/// What `look_at` read of a table.
+#[derive(Debug, Default)]
+struct Seen {
+	/// Empty when the table is not there.
+	columns: Vec<Column>,
+	nullable: BTreeSet<String>,
+	key: Option<Key>,
+	problems: Vec<String>,
+}
+
 pub struct MySqlSource {
 	id: String,
 	node: String,
@@ -1011,11 +1021,7 @@ impl MySqlSource {
 		let mut link = self.home.link(&self.id).await?;
 		let mut conn = self.connect().await?;
 		check_binlog(&mut conn, &self.settings.database).await?;
-		self.fold = conn
-			.query_first::<u8, _>("select @@global.lower_case_table_names")
-			.await?
-			.unwrap_or(0)
-			!= 0;
+		self.fold = folds(&mut conn).await?;
 		let now = self.load_tables(&mut conn, &BTreeMap::new()).await?;
 		let place = link.position().await?;
 		// A finished copy's place was saved with its rows' lsn, a little past the position's own: what follows is
@@ -1108,6 +1114,34 @@ impl MySqlSource {
 		conn: &mut Conn,
 		tables: &BTreeMap<String, Table>,
 	) -> Result<Vec<ForeignKey>, Stop> {
+		let keys = self.every_acting_key(conn, tables).await?;
+		match self.keys_left_out(&keys).into_iter().next() {
+			Some(first) => Err(Stop::Stopped(first)),
+			None => Ok(keys),
+		}
+	}
+
+	/// Those of them that need a column the settings leave out.
+	fn keys_left_out(&self, keys: &[ForeignKey]) -> Vec<String> {
+		let mut out = Vec::new();
+		for k in keys {
+			for (from, to) in &k.columns {
+				if self.skips(&k.child, from) || self.skips(&k.parent, to) {
+					out.push(format!(
+						"skip_columns leaves out a column of the foreign key {} ({}.{from} to {}.{to}), which changes rows by itself, so the project needs both. Take it out of skip_columns",
+						k.name, k.child, k.parent
+					));
+				}
+			}
+		}
+		out
+	}
+
+	async fn every_acting_key(
+		&self,
+		conn: &mut Conn,
+		tables: &BTreeMap<String, Table>,
+	) -> Result<Vec<ForeignKey>, Stop> {
 		type KeyRow = (
 			String,
 			String,
@@ -1160,18 +1194,7 @@ impl MySqlSource {
 				.columns
 				.insert(pair);
 		}
-		let keys: Vec<ForeignKey> = keys.into_values().filter(ForeignKey::acts).collect();
-		for k in &keys {
-			for (from, to) in &k.columns {
-				if self.skips(&k.child, from) || self.skips(&k.parent, to) {
-					return Err(Stop::Stopped(format!(
-						"skip_columns leaves out a column of the foreign key {} ({}.{from} to {}.{to}), which changes rows by itself, so the project needs both. Take it out of skip_columns",
-						k.name, k.child, k.parent
-					)));
-				}
-			}
-		}
-		Ok(keys)
+		Ok(keys.into_values().filter(ForeignKey::acts).collect())
 	}
 
 	fn same_server(&self, p: &BinlogPosition) -> Result<(), Stop> {
@@ -1205,30 +1228,57 @@ impl MySqlSource {
 		name: &str,
 		before: Option<&Table>,
 	) -> Result<Table, Stop> {
+		let seen = self.look_at(conn, name, before).await?;
+		if let Some(first) = seen.problems.into_iter().next() {
+			return Err(Stop::Stopped(first));
+		}
+		let (key, unique) = seen
+			.key
+			.ok_or_else(|| Stop::Retry(format!("the key of {name} was not read")))?;
+		Ok(Table {
+			columns: seen.columns,
+			key,
+			unique,
+			ahead: None,
+		})
+	}
+
+	/// The table as MySQL has it now, and everything about it that Pheme cannot follow.
+	async fn look_at(
+		&self,
+		conn: &mut Conn,
+		name: &str,
+		before: Option<&Table>,
+	) -> Result<Seen, Stop> {
+		let mut seen = Seen::default();
 		let database = &self.settings.database;
-		let rows: Vec<(String, String, String, Option<String>)> = conn
+		let rows: Vec<(String, String, String, Option<String>, String)> = conn
 			.exec(
-				"select column_name, data_type, column_type, character_set_name from information_schema.columns \
+				"select column_name, data_type, column_type, character_set_name, is_nullable from information_schema.columns \
 				 where table_schema = ? and table_name = ? order by ordinal_position",
 				(database, name),
 			)
 			.await?;
 		if rows.is_empty() {
-			return Err(Stop::Stopped(format!(
+			seen.problems.push(format!(
 				"{database}.{name} is not a table this login can read"
-			)));
+			));
+			return Ok(seen);
 		}
-		let mut columns = Vec::with_capacity(rows.len());
-		for (column, data_type, column_type, charset) in rows {
+		let mut columns: Vec<Column> = Vec::with_capacity(rows.len());
+		for (column, data_type, column_type, charset, nullable) in rows {
+			if nullable.eq_ignore_ascii_case("YES") {
+				seen.nullable.insert(column.clone());
+			}
 			let data_type = data_type.to_lowercase();
 			let skipped = self.skips(name, &column);
 			// An enum and a set are numbers of their labels, which MySQL gives in UTF-8.
 			let charset =
 				charset.filter(|_| !skipped && !matches!(data_type.as_str(), "enum" | "set"));
 			if let Some(cs) = charset.as_deref().filter(|cs| !charset::is_read(cs)) {
-				return Err(Stop::Stopped(format!(
+				seen.problems.push(format!(
 					"{database}.{name}.{column} is in the character set {cs}; Pheme reads utf8mb4, utf8mb3, ascii and latin1. Convert the column to utf8mb4, or leave it out with skip_columns"
-				)));
+				));
 			}
 			columns.push(Column {
 				latin1: charset.as_deref() == Some("latin1"),
@@ -1243,13 +1293,11 @@ impl MySqlSource {
 				data_type,
 			});
 		}
-		if let Some(missing) = self.settings.skip_columns.get(name).and_then(|skip| {
-			skip.iter()
-				.find(|s| !columns.iter().any(|c| same_name(&c.name, s)))
-		}) {
-			return Err(Stop::Stopped(format!(
+		let skip = self.settings.skip_columns.get(name).into_iter().flatten();
+		for missing in skip.filter(|s| !columns.iter().any(|c| same_name(&c.name, s))) {
+			seen.problems.push(format!(
 				"skip_columns leaves out {name}.{missing}, and {database}.{name} has no such column. If it was renamed, give its name of now; if it was dropped, take it out of skip_columns"
-			)));
+			));
 		}
 		if let Some(c) = columns.iter().find(|c| c.latin1) {
 			// Each change then says what its text was written in; without it a text could be read wrong.
@@ -1257,10 +1305,10 @@ impl MySqlSource {
 				.query_first("show global variables like 'binlog_row_metadata'")
 				.await?;
 			if said.is_none_or(|(_, how)| how.eq_ignore_ascii_case("NO_LOG")) {
-				return Err(Stop::Stopped(format!(
+				seen.problems.push(format!(
 					"{database}.{name}.{} is latin1, and this server does not write in its binlog which character set a text is in (binlog_row_metadata, from MySQL 8.0). Convert the column to utf8mb4, or leave it out with skip_columns",
 					c.name
-				)));
+				));
 			}
 		}
 		// Without `expression`, which MySQL before 8.0 and MariaDB do not have: such a part has no column.
@@ -1280,44 +1328,39 @@ impl MySqlSource {
 				nullable: nullable.as_deref() == Some("YES"),
 			})
 			.collect();
-		let (key, unique) = key_of(&format!("{database}.{name}"), &columns, &parts, before)
-			.map_err(Stop::Stopped)?;
-		if let Some(&i) = key.iter().find(|&&i| columns[i].skipped) {
-			return Err(Stop::Stopped(format!(
+		match key_of(&format!("{database}.{name}"), &columns, &parts, before) {
+			Ok(key) => seen.key = Some(key),
+			Err(why) => seen.problems.push(why),
+		}
+		let key = seen.key.iter().flat_map(|(key, _)| key);
+		if let Some(&i) = key.into_iter().find(|&&i| columns[i].skipped) {
+			seen.problems.push(format!(
 				"skip_columns leaves out {name}.{}, which is in the key that says which row changed. Take it out of skip_columns",
 				columns[i].name
-			)));
+			));
 		}
 		// Started from a settings file it sees the target, and has it make the same changes (`foreign.rs`).
 		if matches!(self.home, Home::Place(_)) {
-			return Ok(Table {
-				columns,
-				key,
-				unique,
-				ahead: None,
-			});
+			seen.columns = columns;
+			return Ok(seen);
 		}
-		let cascade: Option<(String, String, String, String)> = conn
-			.exec_first(
+		let cascades: Vec<(String, String, String, String)> = conn
+			.exec(
 				"select constraint_name, referenced_table_name, delete_rule, update_rule from information_schema.referential_constraints \
 				 where constraint_schema = ? and table_name = ? \
 				 and (delete_rule in ('CASCADE', 'SET NULL', 'SET DEFAULT') or update_rule in ('CASCADE', 'SET NULL', 'SET DEFAULT'))",
 				(database, name),
 			)
 			.await?;
-		if let Some((constraint, parent, on_delete, on_update)) = cascade {
-			return Err(Stop::Stopped(format!(
+		for (constraint, parent, on_delete, on_update) in cascades {
+			seen.problems.push(format!(
 				"{database}.{name} has the foreign key {constraint} to {parent} (ON DELETE {on_delete}, ON UPDATE {on_update}): \
 				 MySQL changes its rows with their parent's and does not write that to the binlog, so Pheme would miss it. \
 				 Make the key RESTRICT, or take {name} out of this source"
-			)));
+			));
 		}
-		Ok(Table {
-			columns,
-			key,
-			unique,
-			ahead: None,
-		})
+		seen.columns = columns;
+		Ok(seen)
 	}
 
 	/// The first copy; the binlog position to follow from. `unfinished` is an interrupted one's.
@@ -2701,19 +2744,36 @@ async fn binlog_end(conn: &mut Conn) -> Result<(String, u64), Stop> {
 
 /// `binlog_format = ROW`, `binlog_row_image = FULL` and the database not filtered out, or a sentence.
 async fn check_binlog(conn: &mut Conn, database: &str) -> Result<(), Stop> {
+	match binlog_problems(conn, database).await?.into_iter().next() {
+		Some(first) => Err(Stop::Stopped(first)),
+		None => Ok(()),
+	}
+}
+
+/// Whether the server compares table names without case.
+async fn folds(conn: &mut Conn) -> Result<bool, Stop> {
+	let how: Option<u8> = conn
+		.query_first("select @@global.lower_case_table_names")
+		.await?;
+	Ok(how.unwrap_or(0) != 0)
+}
+
+/// Everything in the way of reading this database's changes.
+async fn binlog_problems(conn: &mut Conn, database: &str) -> Result<Vec<String>, Stop> {
+	let mut problems = Vec::new();
 	let (format, image): (String, String) = conn
 		.query_first("select @@global.binlog_format, @@global.binlog_row_image")
 		.await?
 		.ok_or_else(|| Stop::Retry("MySQL did not answer for binlog_format".to_string()))?;
 	if !format.eq_ignore_ascii_case("ROW") {
-		return Err(Stop::Stopped(format!(
+		problems.push(format!(
 			"MySQL's binlog_format is {format}; Pheme reads row changes, so set binlog_format = ROW"
-		)));
+		));
 	}
 	if !image.eq_ignore_ascii_case("FULL") {
-		return Err(Stop::Stopped(format!(
+		problems.push(format!(
 			"MySQL's binlog_row_image is {image}; Pheme needs whole rows, so set binlog_row_image = FULL"
-		)));
+		));
 	}
 	let status = binlog_status(conn).await?;
 	let filter = |column: &str| -> Vec<String> {
@@ -2729,11 +2789,11 @@ async fn check_binlog(conn: &mut Conn, database: &str) -> Result<(), Stop> {
 	let (only, never) = (filter("Binlog_Do_DB"), filter("Binlog_Ignore_DB"));
 	let is = |list: &[String]| list.iter().any(|d| d.eq_ignore_ascii_case(database));
 	if (!only.is_empty() && !is(&only)) || is(&never) {
-		return Err(Stop::Stopped(format!(
+		problems.push(format!(
 			"MySQL leaves the database {database} out of its binlog (binlog_do_db or binlog_ignore_db)"
-		)));
+		));
 	}
-	Ok(())
+	Ok(problems)
 }
 
 /// `` `name` ``, as MySQL quotes an identifier.
@@ -2860,6 +2920,8 @@ impl MySqlSource {
 		Ok(out)
 	}
 }
+
+pub mod check;
 
 #[cfg(test)]
 mod skip_tests;

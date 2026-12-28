@@ -171,6 +171,10 @@ It says how far behind each server and each destination is, and why one is waiti
 A `mysql` source reads text in `utf8mb4`, `utf8mb3`, `ascii` and `latin1`, which MySQL takes as Windows-1252. `skip_columns` names,
 by table, columns that are never read: `{"users": ["password"]}`. A column of the table's key cannot be left out.
 
+Before a first copy, `snout-pheme check <settings.json>` lists everything that would stop it, on both sides at once: character sets,
+keys, foreign keys, missing or different columns, rights, the binlog's settings. It copies and changes nothing, and ends with 0 when
+the copy can start, 1 when it cannot, and 2 when it could not look.
+
 - **A webhook** gets `POST {"events": [...]}` with the header `Pheme-Signature: t=<unix time>,v1=<signature>`.
   The signature is the hex HMAC-SHA256 of `<t>.<body>` with the signing secret. Any answer outside 200 to
   299 is a refusal, and the call is made again.

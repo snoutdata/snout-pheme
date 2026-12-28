@@ -401,6 +401,31 @@ impl Ties {
 	}
 }
 
+/// The foreign keys of the project's schema.
+async fn keys_in(client: &Client, schema: &str) -> Result<Vec<ForeignKey>, PlaceError> {
+	let of: [&(dyn ToSql + Sync); 1] = [&schema];
+	let asked = client.query(KEYS_SQL, &of);
+	let rows = tokio::time::timeout(ANSWER_WITHIN, asked)
+		.await
+		.map_err(|_| PlaceError::Lost("the target did not answer in 30 seconds".to_string()))?
+		.map_err(|e| lost(&e))?;
+	Ok(rows
+		.iter()
+		.map(|row| {
+			let (delete, update): (String, String) = (row.get(3), row.get(4));
+			let (own, theirs): (Vec<String>, Vec<String>) = (row.get(5), row.get(6));
+			ForeignKey {
+				name: row.get(0),
+				child: row.get(1),
+				parent: row.get(2),
+				columns: own.into_iter().zip(theirs).collect(),
+				on_delete: Rule::of(&delete),
+				on_update: Rule::of(&update),
+			}
+		})
+		.collect())
+}
+
 impl Door {
 	/// The source's foreign keys (`source`) against the target's, and what follows from them.
 	pub async fn tie(
@@ -411,7 +436,7 @@ impl Door {
 		copying: bool,
 	) -> Result<Foreign, PlaceError> {
 		let schema = self.schema(database);
-		let there = self.keys(&schema).await?;
+		let there = keys_in(&self.client, &schema).await?;
 		let known = foreign::check(tables, source, &there, &schema, copying)
 			.map_err(PlaceError::Stopped)?;
 		self.ties = Ties {
@@ -443,30 +468,6 @@ impl Door {
 			.get(database)
 			.cloned()
 			.unwrap_or_else(|| database.to_string())
-	}
-
-	async fn keys(&self, schema: &str) -> Result<Vec<ForeignKey>, PlaceError> {
-		let of: [&(dyn ToSql + Sync); 1] = [&schema];
-		let asked = self.client.query(KEYS_SQL, &of);
-		let rows = tokio::time::timeout(ANSWER_WITHIN, asked)
-			.await
-			.map_err(|_| PlaceError::Lost("the target did not answer in 30 seconds".to_string()))?
-			.map_err(|e| lost(&e))?;
-		Ok(rows
-			.iter()
-			.map(|row| {
-				let (delete, update): (String, String) = (row.get(3), row.get(4));
-				let (own, theirs): (Vec<String>, Vec<String>) = (row.get(5), row.get(6));
-				ForeignKey {
-					name: row.get(0),
-					child: row.get(1),
-					parent: row.get(2),
-					columns: own.into_iter().zip(theirs).collect(),
-					on_delete: Rule::of(&delete),
-					on_update: Rule::of(&update),
-				}
-			})
-			.collect())
 	}
 
 	/// Which of these tables, by their full names, have rows.
@@ -844,7 +845,7 @@ impl Door {
 
 	/// Asked after the rows were changed: from then on their tables' keys cannot be altered before the commit.
 	async fn keys_as_they_were(&self) -> Result<(), PlaceError> {
-		let mut now = self.keys(&self.ties.schema).await?;
+		let mut now = keys_in(&self.client, &self.ties.schema).await?;
 		now.retain(|k| {
 			k.acts() && self.ties.tables.contains(&k.child) && self.ties.tables.contains(&k.parent)
 		});
@@ -953,6 +954,8 @@ fn displaced(source: &str) -> PlaceError {
 		"another program has taken over the source {source} in this database, so this one stops"
 	))
 }
+
+pub mod look;
 
 #[cfg(test)]
 mod tests;

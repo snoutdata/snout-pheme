@@ -2,7 +2,7 @@
 # Pheme started from a settings file, end to end on this machine: MySQL 8.0 with a certificate from an authority made
 # here, Postgres 19 as the project, owned by a login that is no superuser, and Pheme as a debug build. Triggers in MySQL journal every change, triggers in Postgres every
 # change that arrives, and the two journals are compared, change by change, with the final rows.
-#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points remove latin1 skip]
+#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points remove latin1 skip check]
 # PHEME_ROUTER=<a snout-lepis image>: the program reaches Postgres through that router over TLS, its certificate checked, as it
 # does a project; a router restarts in the middle too.
 # PHEME_BIN=<another debug build>: to see that a build with a fault in it does not pass.
@@ -10,7 +10,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; stack="$(cd "$here/.." && pwd)"
 . "$stack/scripts/absent.sh"
-steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points remove latin1 skip); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
+steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points remove latin1 skip check); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
 run="pheme-private-$$"; work="$(mktemp -d "${TMPDIR:-/tmp}/pheme-private.XXXXXX")"; pheme=; first=; far=
 export PHEME_TEST_PRIVATE_DESTINATIONS=1
 cleanup() {
@@ -591,6 +591,71 @@ SQL
 		[ "$(pg -c "select count(*) from pheme.place where position::text ~ 'S3CRET|B1GB1G'")" = 0 ] || fail "a value left out is in the place"
 		[ "$(pg -c "select count(*) from pheme.place where source = 'less'")" = 1 ] || fail "no place to look in"
 		echo "left out in the copy, in the changes and after a rename; refused for a key, and not brought back without a new copy"
+		;;
+	check)
+		# Planted on purpose, one of each: the check has to tell all of them at once, and change nothing.
+		my <<-'SQL'
+			create table c_ok (id int primary key, name varchar(20) character set latin1, flag tinyint(1), at datetime, total decimal(10,2), kind enum('a', 'b'));
+			create table c_text (id int primary key, t text character set cp1251, v varchar(10) character set cp1251);
+			create table c_nokey (a int, b int);
+			create table c_gone (id int primary key);
+			create table c_cols (id int primary key, missing int, d datetime, big bigint, maybe varchar(10), short varchar(60));
+			create table c_key (id int primary key);
+			create table c_rights (id int primary key);
+			create table c_par (id int primary key);
+			create table c_kid (id int primary key, p int, foreign key (p) references c_par (id) on delete cascade);
+			create user blind identified by 'phemepw' require ssl;
+			grant select, lock tables on shop.* to blind;
+		SQL
+		pg <<-'SQL'
+			create table c_ok (id int primary key, name text, flag boolean, at timestamp, total numeric(10,2), kind text);
+			create table c_text (id int primary key, t text, v text);
+			create table c_nokey (a int, b int);
+			create table c_cols (id int primary key, d integer, big integer, maybe text not null, short varchar(20), extra int not null);
+			create table c_key (id int);
+			create table c_rights (id int primary key);
+			create table c_par (id int primary key);
+			create table c_kid (id int primary key, p int);
+		SQL
+		grants c_ok c_text c_nokey c_cols c_key c_par c_kid
+		looks() { # <name> <the exit it has to have>
+			local got=0
+			"$bin" check "$work/$1.json" >"$work/$1.txt" 2>>"$work/$1.log" || got=$?
+			[ "$got" = "$2" ] || { cat "$work/$1.txt" >&2; fail "the check of $1 ended with $got, not $2"; }
+		}
+		tells() { grep -q -- "$2" "$work/$1.txt" || { cat "$work/$1.txt" >&2; fail "the check of $1 does not tell: $2"; }; }
+		settings bad localhost "$ca" c_ok,c_text,c_nokey,c_gone,c_cols,c_key,c_rights,c_par,c_kid,c_nowhere
+		looks bad 1
+		while read -r line; do tells bad "$line"; done <<-'EOF'
+			^PROBLEM   shop.c_text.t is in the character set cp1251
+			^PROBLEM   shop.c_text.v is in the character set cp1251
+			^PROBLEM   shop.c_nokey has no primary key
+			^PROBLEM   c_gone: the project has no table "public"."c_gone"
+			^PROBLEM   c_cols.missing: "public"."c_cols" has no such column
+			^PROBLEM   c_cols.d: datetime does not go into integer
+			^PROBLEM   c_cols.extra: it is NOT NULL in the project
+			^PROBLEM   c_key: "public"."c_key" needs a primary key or a unique key on exactly (id)
+			^PROBLEM   c_rights: the login copy may not read and write
+			^PROBLEM   c_kid has the foreign key c_kid_ibfk_1 to c_par
+			^PROBLEM   shop.c_nowhere is not a table this login can read
+			^MAY STOP  c_cols.big: bigint holds more than integer does
+			^MAY STOP  c_cols.maybe: it can be NULL in MySQL
+			^MAY STOP  c_cols.short: varchar(60) goes into character varying(20)
+			^Looked at 9 of 10 tables of shop: 11 problems, 3 things
+		EOF
+		! grep -q 'c_ok' "$work/bad.txt" || fail "the check has something against a table with nothing wrong"
+		# Nothing was taken, made or copied by looking.
+		[ "$(pg -c "select to_regclass('pheme.place') is null or not exists (select from pg_stat_user_tables where relname = 'place' and n_tup_ins > 0 and schemaname = 'pheme')")" = t ] || [ "$(pg -c "select count(*) from pheme.place where source = 'bad'")" = 0 ] || fail "the check took a place"
+		[ "$(count c_ok)" = 0 ] || fail "the check copied"
+		# It could not look, or may not read the changes: never a pass.
+		settings away localhost "$work/tls/other.pem" c_ok; looks away 2; tells away '^Could not check: '
+		settings blind localhost "$ca" c_ok; sed -i.bak 's/"username": "pheme"/"username": "blind"/' "$work/blind.json"; looks blind 1; tells blind 'grant replication slave, replication client'
+		# What it passes, a run copies.
+		my -e "insert into c_ok values (1, 'José', 1, '2026-01-02 03:04:05', 9.50, 'b')"
+		settings good localhost "$ca" c_ok; looks good 0; tells good '^Looked at 1 of 1 tables of shop: 0 problems, 0 things .* The copy can start'
+		start good; says good 'first copy done'; looks good 0; stop
+		[ "$(pg -c "select id, name, flag, at, total, kind from c_ok")" = "1|José|t|2026-01-02 03:04:05|9.50|b" ] || fail "c_ok did not arrive as it is"
+		echo "11 problems and 3 warnings told at once, nothing changed; what passed was then copied"
 		;;
 	*) fail "unknown step $s" ;;
 	esac

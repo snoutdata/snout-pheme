@@ -15,7 +15,10 @@ use serde_json::json;
 
 use crate::api_types::ConnectorSpec;
 use crate::connect::mysql::MySqlSource;
+use crate::connect::mysql::check::Checked;
 use crate::connect::place::{SCHEMA, Target};
+
+const CHECK_WITHIN: Duration = Duration::from_secs(600);
 
 /// The settings file. No password in it: each is a file of its own.
 #[derive(Debug, Clone, Deserialize)]
@@ -120,6 +123,19 @@ impl Settings {
 
 /// Copy, then follow, for good. Only a setting that cannot work comes back.
 pub async fn run(settings: Settings) -> Result<(), String> {
+	source_of(settings)?.run().await;
+	Ok(())
+}
+
+/// Everything in the way of that, on both sides. Nothing is copied or changed.
+pub async fn check(settings: Settings) -> Result<Checked, String> {
+	let mut source = source_of(settings)?;
+	tokio::time::timeout(CHECK_WITHIN, source.check())
+		.await
+		.map_err(|_| "the check did not end in 10 minutes".to_string())?
+}
+
+fn source_of(settings: Settings) -> Result<MySqlSource, String> {
 	let (Source::MySql(mysql), Destination::Cluster(cluster)) =
 		(&settings.source, &settings.destination);
 	let ca = match &mysql.ca_file {
@@ -140,10 +156,7 @@ pub async fn run(settings: Settings) -> Result<(), String> {
 		"secret": { "username": mysql.username, "password": password(&mysql.password_file)? },
 	}))
 	.map_err(|e| e.to_string())?;
-	MySqlSource::from_file(&spec, target, Private::of(mysql), ca)?
-		.run()
-		.await;
-	Ok(())
+	MySqlSource::from_file(&spec, target, Private::of(mysql), ca)
 }
 
 /// A password from its file, without the line's end.

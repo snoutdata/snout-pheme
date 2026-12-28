@@ -68,13 +68,28 @@ impl Column {
 	}
 
 	/// The N of `bit(N)` or `binary(N)`.
-	fn length(&self) -> Option<usize> {
+	pub fn length(&self) -> Option<usize> {
 		let (_, rest) = self.column_type.split_once('(')?;
 		rest.split_once(')')?.0.trim().parse().ok()
 	}
 
-	fn bits(&self) -> usize {
+	pub fn bits(&self) -> usize {
 		self.length().unwrap_or(1)
+	}
+
+	/// The P and the S of `decimal(P,S)`.
+	pub fn digits(&self) -> (usize, usize) {
+		let size = self
+			.column_type
+			.split_once('(')
+			.and_then(|(_, rest)| rest.split_once(')'));
+		let (digits, scale) = size
+			.and_then(|(s, _)| s.split_once(','))
+			.unwrap_or(("10", "0"));
+		(
+			digits.trim().parse().unwrap_or(10),
+			scale.trim().parse().unwrap_or(0),
+		)
 	}
 }
 
