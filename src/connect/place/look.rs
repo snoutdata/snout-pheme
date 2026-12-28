@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use tokio_postgres::Client;
 
-use super::{ANSWER_WITHIN, PlaceError, Target, keys_in, lost, setup_sql};
+use super::{ANSWER_WITHIN, Door, PlaceError, Target, keys_in, lost, setup_sql};
 use crate::connect::fit::{Sample, TheirColumn, Theirs};
 use crate::connect::foreign::ForeignKey;
 use crate::connect::quote_ident;
@@ -50,6 +50,40 @@ pub struct Begun {
 	/// It has a place there.
 	pub known: bool,
 	pub problem: Option<String>,
+}
+
+/// The columns of these tables of the project.
+async fn columns_in(
+	client: &Client,
+	schema: &str,
+	names: &[String],
+) -> Result<BTreeMap<String, Vec<TheirColumn>>, PlaceError> {
+	let mut out: BTreeMap<String, Vec<TheirColumn>> = BTreeMap::new();
+	for row in client
+		.query(COLUMNS_SQL, &[&schema, &names])
+		.await
+		.map_err(|e| lost(&e))?
+	{
+		out.entry(row.get(0)).or_default().push(TheirColumn {
+			name: row.get(1),
+			kind: row.get(2),
+			not_null: row.get(3),
+			has_default: row.get(4),
+			always: row.get(5),
+		});
+	}
+	Ok(out)
+}
+
+impl Door {
+	/// The columns the project has for these tables of the source.
+	pub async fn columns(
+		&self,
+		database: &str,
+		names: &[String],
+	) -> Result<BTreeMap<String, Vec<TheirColumn>>, PlaceError> {
+		columns_in(&self.client, &self.schema(database), names).await
+	}
 }
 
 impl Target {
@@ -127,22 +161,8 @@ impl Look {
 			let t = out.entry(row.get(0)).or_default();
 			(t.writes, t.truncates) = (row.get(1), row.get(2));
 		}
-		for row in self
-			.client
-			.query(COLUMNS_SQL, &[&schema, &names])
-			.await
-			.map_err(|e| lost(&e))?
-		{
-			out.entry(row.get(0))
-				.or_default()
-				.columns
-				.push(TheirColumn {
-					name: row.get(1),
-					kind: row.get(2),
-					not_null: row.get(3),
-					has_default: row.get(4),
-					always: row.get(5),
-				});
+		for (name, columns) in columns_in(&self.client, schema, names).await? {
+			out.entry(name).or_default().columns = columns;
 		}
 		for row in self
 			.client

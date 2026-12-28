@@ -47,6 +47,7 @@ use crate::connect::address;
 use crate::connect::authority;
 use crate::connect::charset;
 use crate::connect::deliver::Backoff;
+use crate::connect::fit;
 use crate::connect::foreign::{self, Foreign, ForeignKey, Rule, same_keys};
 use crate::connect::home::{Home, Link};
 use crate::connect::mysql_statement::{self, Change, Statement, Step, Where};
@@ -1052,6 +1053,7 @@ impl MySqlSource {
 			)));
 		}
 		let copying = saved.as_ref().is_none_or(|p| p.copying);
+		self.fed(&link, &now, copying).await?;
 		let foreign = self.foreign(&mut link, &mut conn, &now, copying).await?;
 		let start = match saved {
 			Some(p) if !p.copying => {
@@ -1068,6 +1070,49 @@ impl MySqlSource {
 		self.note = nulled_said(&start.nulled);
 		self.live().await;
 		self.follow(&mut link, start, saved_lsn).await
+	}
+
+	fn skip_of(&self, table: &str) -> &[String] {
+		self.settings
+			.skip_columns
+			.get(table)
+			.map_or(&[], Vec::as_slice)
+	}
+
+	/// Whether every column the project has gets its values, where this source sees the project. A first copy that would
+	/// leave one empty unasked does not begin; one that runs says it, since the project may have got a column of its own.
+	async fn fed(
+		&self,
+		link: &Link,
+		tables: &BTreeMap<String, Table>,
+		copying: bool,
+	) -> Result<(), Stop> {
+		let Link::Place(door) = link else {
+			return Ok(());
+		};
+		let theirs = door
+			.columns(&self.settings.database, &self.settings.tables)
+			.await
+			.map_err(LinkError::from)?;
+		for (name, table) in tables {
+			let (skip, there) = (
+				self.skip_of(name),
+				theirs.get(name).map_or(&[][..], Vec::as_slice),
+			);
+			if let Some(first) = fit::strange_skips(name, &table.columns, skip, there)
+				.into_iter()
+				.next()
+			{
+				return Err(Stop::Stopped(first));
+			}
+			for unfed in fit::unfed(name, &table.columns, skip, there) {
+				if copying {
+					return Err(Stop::Stopped(unfed));
+				}
+				tracing::warn!(connector = %self.id, "{unfed}");
+			}
+		}
+		Ok(())
 	}
 
 	async fn live(&self) {
@@ -1265,6 +1310,12 @@ impl MySqlSource {
 			));
 			return Ok(seen);
 		}
+		if !rights::may_read(conn, database, name).await? {
+			seen.problems.push(format!(
+				"{name}: the login {0} may not read all of it, and MySQL does not show it the columns it may not read. Run there: grant select on {1}.{2} to '{0}'@'%'",
+				self.secret.username, quote(database), quote(name)
+			));
+		}
 		let mut columns: Vec<Column> = Vec::with_capacity(rows.len());
 		for (column, data_type, column_type, charset, nullable) in rows {
 			if nullable.eq_ignore_ascii_case("YES") {
@@ -1293,11 +1344,17 @@ impl MySqlSource {
 				data_type,
 			});
 		}
-		let skip = self.settings.skip_columns.get(name).into_iter().flatten();
-		for missing in skip.filter(|s| !columns.iter().any(|c| same_name(&c.name, s))) {
-			seen.problems.push(format!(
-				"skip_columns leaves out {name}.{missing}, and {database}.{name} has no such column. If it was renamed, give its name of now; if it was dropped, take it out of skip_columns"
-			));
+		// One the table had until now: renamed, it would be copied under its new name. Of the others the project is asked
+		// first, where this source sees it (`fed`): a column of its own may be named too.
+		for missing in self
+			.skip_of(name)
+			.iter()
+			.filter(|s| !columns.iter().any(|c| same_name(&c.name, s)))
+		{
+			let had = before.is_some_and(|b| b.columns.iter().any(|c| same_name(&c.name, missing)));
+			if had || !matches!(self.home, Home::Place(_)) {
+				seen.problems.push(fit::no_such_skip(name, missing));
+			}
 		}
 		if let Some(c) = columns.iter().find(|c| c.latin1) {
 			// Each change then says what its text was written in; without it a text could be read wrong.
@@ -2922,6 +2979,7 @@ impl MySqlSource {
 }
 
 pub mod check;
+mod rights;
 
 #[cfg(test)]
 mod skip_tests;

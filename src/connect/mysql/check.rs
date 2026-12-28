@@ -2,6 +2,7 @@
 //! one is started. It takes no lock, saves no place, copies and changes nothing. What it finds at the source
 //! is found by the same code a run is stopped by (`look_at`, `binlog_problems`, `foreign::look`).
 
+use super::rights::may_lock;
 use super::*;
 use crate::connect::fit::{Found, Ours, fit};
 use crate::connect::quote_ident;
@@ -38,7 +39,7 @@ impl Checked {
 		};
 		out.push_str(&format!(
 			"Looked at {} of {} tables of {}: {} problems, {} things that may stop it later. {end}.\n\
-			 Nothing was copied or changed. Not looked at: the rows themselves (a zero date, a number too large), and the short lock a first copy begins with.\n",
+			 Nothing was copied or changed. Not looked at: the rows themselves (a zero date, a number too large), and whether another session would hold up the short lock a first copy begins with.\n",
 			self.tables, self.asked, self.database, self.found.problems.len(), self.found.notes.len()
 		));
 		out
@@ -94,6 +95,12 @@ impl MySqlSource {
 		let schema = target.schema_of(&database);
 		let begun = target.begun(look).await.map_err(project)?;
 		found.problems.extend(begun.problem);
+		if begun.copying && !may_lock(&mut conn, &database).await? {
+			found.problems.push(format!(
+				"the login {0} may not lock the tables of {database}, which the first copy does for a moment. Run there: grant select, lock tables on {1}.* to '{0}'@'%'",
+				self.secret.username, quote(&database)
+			));
+		}
 		let theirs = look.tables(&schema, &names).await.map_err(project)?;
 		let mut tables = BTreeMap::new();
 		let mut samples = Vec::new();
@@ -110,9 +117,17 @@ impl MySqlSource {
 				key: key.iter().map(|&i| seen.columns[i].name.clone()).collect(),
 				columns: seen.columns.clone(),
 				nullable: seen.nullable,
+				skip: self.skip_of(name).to_vec(),
 			};
 			let whole = format!("{}.{}", quote_ident(&schema), quote_ident(name));
-			let (more, values) = fit(name, &whole, &ours, theirs.get(name), &look.login);
+			let (more, values) = fit(
+				name,
+				&whole,
+				&ours,
+				theirs.get(name),
+				&look.login,
+				begun.copying,
+			);
 			found.problems.extend(more.problems);
 			found.notes.extend(more.notes);
 			samples.extend(values);

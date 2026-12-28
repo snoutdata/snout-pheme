@@ -36,6 +36,8 @@ pub struct Ours {
 	/// The columns that say which row changed; none when the table has no usable key.
 	pub key: Vec<String>,
 	pub nullable: BTreeSet<String>,
+	/// What the settings leave out, by name.
+	pub skip: Vec<String>,
 }
 
 /// What stops a copy, and what may stop it later, by the values it meets.
@@ -55,16 +57,61 @@ pub struct Sample {
 	pub refused: String,
 }
 
-/// `name` is the source's, `whole` the project's name for the table.
+fn named(columns: &[Column], name: &str) -> bool {
+	columns.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+}
+
+/// Columns of the project that nothing is copied into, though nobody said so. Whatever the reason, a copy would call
+/// itself done with them empty: MySQL does not show a login the columns it may not read.
+pub fn unfed(name: &str, ours: &[Column], skip: &[String], theirs: &[TheirColumn]) -> Vec<String> {
+	theirs
+		.iter()
+		.filter(|t| !t.always && !named(ours, &t.name))
+		.filter(|t| !skip.iter().any(|s| s.eq_ignore_ascii_case(&t.name)))
+		.map(|t| {
+			format!(
+				"{name}.{0}: the project has this column, and MySQL shows this login none of that name, so nothing would be copied into it. If MySQL has it, grant select on the whole table there; if it is the project's own, name {0} in skip_columns",
+				t.name
+			)
+		})
+		.collect()
+}
+
+/// Names in skip_columns that neither side has: most likely misspelled, with the column they meant copied.
+pub fn strange_skips(
+	name: &str,
+	ours: &[Column],
+	skip: &[String],
+	theirs: &[TheirColumn],
+) -> Vec<String> {
+	skip.iter()
+		.filter(|s| !named(ours, s) && !theirs.iter().any(|t| t.name.eq_ignore_ascii_case(s)))
+		.map(|s| no_such_skip(name, s))
+		.collect()
+}
+
+pub fn no_such_skip(name: &str, column: &str) -> String {
+	format!(
+		"skip_columns leaves out {name}.{column}, and {name} has no such column. If it was renamed, give its name of now; if it was dropped, take it out of skip_columns"
+	)
+}
+
+/// `name` is the source's, `whole` the project's name for the table. `copying`: its first copy is not done.
 pub fn fit(
 	name: &str,
 	whole: &str,
 	ours: &Ours,
 	theirs: Option<&Theirs>,
 	login: &str,
+	copying: bool,
 ) -> (Found, Vec<Sample>) {
 	let mut found = Found::default();
 	let mut samples = Vec::new();
+	let none = Vec::new();
+	let there = theirs.map_or(&none, |t| &t.columns);
+	found
+		.problems
+		.extend(strange_skips(name, &ours.columns, &ours.skip, there));
 	let Some(theirs) = theirs else {
 		found.problems.push(format!(
 			"{name}: the project has no table {whole}. Make it there"
@@ -113,22 +160,28 @@ pub fn fit(
 		}
 		samples.extend(samples_of(name, c, &there.kind));
 	}
-	for t in theirs
+	// Without a default there Postgres refuses the row, whoever left the column out.
+	let (refused, rest): (Vec<_>, Vec<_>) = theirs
 		.columns
 		.iter()
-		.filter(|t| t.not_null && !t.has_default && !t.always)
-	{
-		if !ours.columns.iter().any(|c| c.name == t.name && !c.skipped)
-			&& !ours
+		.filter(|t| {
+			!ours
 				.columns
 				.iter()
 				.any(|c| !c.skipped && c.name.eq_ignore_ascii_case(&t.name))
-		{
-			found.problems.push(format!(
-				"{name}.{}: it is NOT NULL in the project, with no default, and nothing is copied into it. Give it a default there, let it be NULL, or drop it",
-				t.name
-			));
-		}
+		})
+		.cloned()
+		.partition(|t| t.not_null && !t.has_default && !t.always);
+	for t in refused {
+		found.problems.push(format!(
+			"{name}.{}: it is NOT NULL in the project, with no default, and nothing is copied into it. Give it a default there, let it be NULL, or drop it",
+			t.name
+		));
+	}
+	let unfed = unfed(name, &ours.columns, &ours.skip, &rest);
+	match copying {
+		true => found.problems.extend(unfed),
+		false => found.notes.extend(unfed),
 	}
 	let key: BTreeSet<String> = ours.key.iter().cloned().collect();
 	if !key.is_empty() && !theirs.uniques.contains(&key) {

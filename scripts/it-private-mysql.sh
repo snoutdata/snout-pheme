@@ -2,7 +2,7 @@
 # Pheme started from a settings file, end to end on this machine: MySQL 8.0 with a certificate from an authority made
 # here, Postgres 19 as the project, owned by a login that is no superuser, and Pheme as a debug build. Triggers in MySQL journal every change, triggers in Postgres every
 # change that arrives, and the two journals are compared, change by change, with the final rows.
-#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points remove latin1 skip check]
+#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points remove latin1 skip check rights narrowed]
 # PHEME_ROUTER=<a snout-lepis image>: the program reaches Postgres through that router over TLS, its certificate checked, as it
 # does a project; a router restarts in the middle too.
 # PHEME_BIN=<another debug build>: to see that a build with a fault in it does not pass.
@@ -10,7 +10,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; stack="$(cd "$here/.." && pwd)"
 . "$stack/scripts/absent.sh"
-steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points remove latin1 skip check); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
+steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points remove latin1 skip check rights narrowed); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
 run="pheme-private-$$"; work="$(mktemp -d "${TMPDIR:-/tmp}/pheme-private.XXXXXX")"; pheme=; first=; far=
 export PHEME_TEST_PRIVATE_DESTINATIONS=1
 cleanup() {
@@ -122,6 +122,8 @@ d = {"kind": "cluster", "target_url_public": f"postgres://127.0.0.1:{pg}/postgre
 json.dump({"name": name, "source": s, "destination": d}, open(f"{work}/{name}.json", "w"))
 PY
 }
+# login <name> <login>: its settings with another MySQL login.
+login() { sed -i.bak "s/\"username\": \"pheme\"/\"username\": \"$2\"/" "$work/$1.json"; }
 # A step back of the place is never right: the first one in any log ends the run.
 net() { ! grep -l 'the source went back' "$work"/*.log 2>/dev/null || fail "a source went back"; }
 start() { "$bin" "$work/$1.json" 2>>"$work/$1.log" & pheme=$!; }
@@ -604,8 +606,15 @@ SQL
 			create table c_rights (id int primary key);
 			create table c_par (id int primary key);
 			create table c_kid (id int primary key, p int, foreign key (p) references c_par (id) on delete cascade);
+			create table c_warn (id int primary key, big bigint);
 			create user blind identified by 'phemepw' require ssl;
 			grant select, lock tables on shop.* to blind;
+			create user looker identified by 'phemepw' require ssl;
+			grant select on shop.* to looker;
+			create user partly identified by 'phemepw' require ssl;
+			grant select (id) on shop.c_ok to partly;
+			grant lock tables on shop.* to partly;
+			grant replication slave, replication client on *.* to looker, partly;
 		SQL
 		pg <<-'SQL'
 			create table c_ok (id int primary key, name text, flag boolean, at timestamp, total numeric(10,2), kind text);
@@ -616,15 +625,28 @@ SQL
 			create table c_rights (id int primary key);
 			create table c_par (id int primary key);
 			create table c_kid (id int primary key, p int);
+			create table c_warn (id int primary key, big integer);
 		SQL
-		grants c_ok c_text c_nokey c_cols c_key c_par c_kid
+		grants c_ok c_text c_nokey c_cols c_key c_par c_kid c_warn
 		looks() { # <name> <the exit it has to have>
 			local got=0
 			"$bin" check "$work/$1.json" >"$work/$1.txt" 2>>"$work/$1.log" || got=$?
 			[ "$got" = "$2" ] || { cat "$work/$1.txt" >&2; fail "the check of $1 ended with $got, not $2"; }
 		}
 		tells() { grep -q -- "$2" "$work/$1.txt" || { cat "$work/$1.txt" >&2; fail "the check of $1 does not tell: $2"; }; }
-		settings bad localhost "$ca" c_ok,c_text,c_nokey,c_gone,c_cols,c_key,c_rights,c_par,c_kid,c_nowhere
+		# Both databases whole, MySQL's users and the place of its binlog, where any write would show.
+		dumps() {
+			docker exec -e MYSQL_PWD=pw "$run-my" mysqldump -h127.0.0.1 -uroot --databases shop --single-transaction --routines --events --triggers --skip-dump-date --no-tablespaces >"$work/$1.dump-my" 2>/dev/null
+			my -e 'show master status; select * from mysql.user order by user, host' >>"$work/$1.dump-my"
+			docker exec "$run-pg" pg_dumpall -U postgres | sed -E '/^\\(un)?restrict /d' >"$work/$1.dump-pg"
+			grep -q 'CREATE TABLE `c_ok`' "$work/$1.dump-my" && grep -q 'CREATE TABLE public.c_ok' "$work/$1.dump-pg" || fail "the dumps are not whole"
+		}
+		dumps before
+		all=c_ok,c_text,c_nokey,c_gone,c_cols,c_key,c_rights,c_par,c_kid,c_nowhere
+		# A login that may read and nothing more: enough to look, not to copy.
+		settings reader localhost "$ca" $all; login reader looker; looks reader 1
+		tells reader '^PROBLEM   the login looker may not lock the tables of shop'; tells reader ' 12 problems, 3 things'
+		settings bad localhost "$ca" $all
 		looks bad 1
 		while read -r line; do tells bad "$line"; done <<-'EOF'
 			^PROBLEM   shop.c_text.t is in the character set cp1251
@@ -644,18 +666,82 @@ SQL
 			^Looked at 9 of 10 tables of shop: 11 problems, 3 things
 		EOF
 		! grep -q 'c_ok' "$work/bad.txt" || fail "the check has something against a table with nothing wrong"
-		# Nothing was taken, made or copied by looking.
-		[ "$(pg -c "select to_regclass('pheme.place') is null or not exists (select from pg_stat_user_tables where relname = 'place' and n_tup_ins > 0 and schemaname = 'pheme')")" = t ] || [ "$(pg -c "select count(*) from pheme.place where source = 'bad'")" = 0 ] || fail "the check took a place"
+		dumps after
+		for d in my pg; do cmp "$work/before.dump-$d" "$work/after.dump-$d" || fail "the check changed something ($d)"; done
 		[ "$(count c_ok)" = 0 ] || fail "the check copied"
 		# It could not look, or may not read the changes: never a pass.
 		settings away localhost "$work/tls/other.pem" c_ok; looks away 2; tells away '^Could not check: '
-		settings blind localhost "$ca" c_ok; sed -i.bak 's/"username": "pheme"/"username": "blind"/' "$work/blind.json"; looks blind 1; tells blind 'grant replication slave, replication client'
+		settings blind localhost "$ca" c_ok; login blind blind; looks blind 1; tells blind 'grant replication slave, replication client'
+		settings part localhost "$ca" c_ok; login part partly; looks part 1; tells part '^PROBLEM   c_ok: the login partly may not read all of it'
+		# Warnings alone do not stop a script.
+		settings warn localhost "$ca" c_warn; looks warn 0; tells warn '^MAY STOP  c_warn.big'; tells warn ' 0 problems, 1 things .* The copy can start'
 		# What it passes, a run copies.
 		my -e "insert into c_ok values (1, 'José', 1, '2026-01-02 03:04:05', 9.50, 'b')"
 		settings good localhost "$ca" c_ok; looks good 0; tells good '^Looked at 1 of 1 tables of shop: 0 problems, 0 things .* The copy can start'
 		start good; says good 'first copy done'; looks good 0; stop
 		[ "$(pg -c "select id, name, flag, at, total, kind from c_ok")" = "1|José|t|2026-01-02 03:04:05|9.50|b" ] || fail "c_ok did not arrive as it is"
-		echo "11 problems and 3 warnings told at once, nothing changed; what passed was then copied"
+		dumps copied; ! cmp -s "$work/after.dump-pg" "$work/copied.dump-pg" || fail "a copy does not show in the dumps, so they prove nothing"
+		echo "11 problems and 3 warnings told at once, both databases the same before and after; what passed was then copied"
+		;;
+	rights)
+		# MySQL hides the columns a login may not read. A copy without them would look whole.
+		my <<-'SQL'
+			create table r_some (id int primary key, seen varchar(20), hidden varchar(20));
+			insert into r_some values (1, 'a', 'b');
+			create user some identified by 'phemepw' require ssl;
+			grant select (id, seen) on shop.r_some to some;
+			grant lock tables on shop.* to some;
+			grant replication slave, replication client on *.* to some;
+		SQL
+		pg -c "create table r_some (id int primary key, seen text, hidden text)"; grants r_some
+		settings some localhost "$ca" r_some; login some some; start some
+		for _ in $(seq 40); do grep -q 'may not read all of it\|first copy done' "$work/some.log" && break; sleep 0.5; done
+		stop; [ "$(count r_some)" = 0 ] || fail "copied without the column the login may not read: $(pg -P null=NULL -c "select * from r_some")"
+		says some 'may not read all of it'
+		my -e "grant select on shop.r_some to some"; free some; start some; says some 'first copy done'; stop
+		[ "$(pg -c "select * from r_some")" = "1|a|b" ] || fail "r_some did not arrive whole"
+		# By its result, whatever the cause: a column of the project that MySQL shows nothing for.
+		my -e "create table r_own (id int primary key, seen varchar(20)); insert into r_own values (1, 'a')"
+		pg -c "create table r_own (id int primary key, seen text, mine text, twice int generated always as (id * 2) stored)"; grants r_own
+		settings own localhost "$ca" r_own; start own
+		for _ in $(seq 40); do grep -q 'nothing would be copied into it\|first copy done' "$work/own.log" && break; sleep 0.5; done
+		stop; [ "$(count r_own)" = 0 ] || fail "copied with a column of the project left empty, and nobody told"
+		says own 'r_own.mine: the project has this column'; free own
+		SKIP='{"r_own": ["mine"]}' settings own localhost "$ca" r_own; start own; says own 'first copy done'; stop; free own
+		[ "$(pg -P null=NULL -c "select * from r_own")" = "1|a|NULL|2" ] || fail "r_own did not arrive as asked"
+		SKIP='{"r_own": ["mien"]}' settings own localhost "$ca" r_own; start own; says own 'skip_columns leaves out r_own.mien'; stop
+		echo "stopped before the copy, by the login's rights and by an empty column, and copied whole once both were settled"
+		;;
+	narrowed)
+		# The binlog carries every column by its place. Once the login sees fewer of them, a value must never land in another's.
+		my <<-'SQL'
+			create table n_kept (id int primary key, a varchar(20), b varchar(20), c varchar(20));
+			create table n_shape (id int primary key, a varchar(20), b varchar(20), c varchar(20));
+			insert into n_kept values (1, 'a1', 'b1', 'c1'); insert into n_shape values (1, 'a1', 'b1', 'c1');
+			create user less identified by 'phemepw' require ssl;
+			grant select on shop.n_kept to less; grant select on shop.n_shape to less;
+			grant lock tables on shop.* to less;
+			grant replication slave, replication client on *.* to less;
+		SQL
+		for t in n_kept n_shape; do pg -c "create table $t (id int primary key, a text, b text, c text)"; grants $t; done
+		bad=
+		for t in n_kept n_shape; do
+			settings $t localhost "$ca" $t; login $t less; start $t; says $t 'first copy done'
+			[ $t = n_shape ] || { stop; free $t; }
+			my -e "revoke select on shop.$t from less; grant select (id, a, c) on shop.$t to less; insert into $t values (2, 'a2', 'b2', 'c2')"
+			if [ $t = n_kept ]; then start $t; else pg -c "alter table $t add column d text"; my -e "alter table $t add column d varchar(20); insert into $t values (3, 'a3', 'b3', 'c3', 'd3')"; fi
+			for _ in $(seq 30); do grep -q 'may not read all of it' "$work/$t.log" && break; sleep 0.5; done
+			stop; free $t
+			wrong="$(pg -P null=NULL -c "select * from $t where (a, b, c) is distinct from ('a' || id, 'b' || id, 'c' || id)")"
+			echo "$t after the grant was narrowed: $(pg -P null=NULL -c "select * from $t order by id" | tr '\n' ' ')"
+			[ -z "$wrong" ] || bad="$bad; $t holds what MySQL does not: $wrong"
+			grep -q 'may not read all of it' "$work/$t.log" || bad="$bad; $t was read on without a word"
+		done
+		[ -z "$bad" ] || fail "${bad#; }"
+		for t in n_kept n_shape; do my -e "grant select on shop.$t to less"; done
+		start n_kept; for _ in $(seq 40); do [ "$(count n_kept)" = 2 ] && break; sleep 0.5; done; stop
+		[ "$(pg -c "select id, a, b, c from n_kept order by id" | tr '\n' ' ')" = "1|a1|b1|c1 2|a2|b2|c2 " ] || fail "n_kept did not go on whole"
+		echo "stopped at the next start and at the next ALTER, nothing in a wrong column, and went on whole with the right given back"
 		;;
 	*) fail "unknown step $s" ;;
 	esac

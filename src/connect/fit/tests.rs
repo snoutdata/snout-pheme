@@ -13,6 +13,7 @@ fn ours(columns: &[(&str, &str)]) -> Ours {
 			.collect(),
 		key: vec!["id".to_string()],
 		nullable: BTreeSet::new(),
+		skip: Vec::new(),
 	}
 }
 
@@ -35,7 +36,7 @@ fn theirs(columns: &[(&str, &str)]) -> Theirs {
 }
 
 fn told(ours: &Ours, theirs: &Theirs) -> Found {
-	fit("t", "\"public\".\"t\"", ours, Some(theirs), "copy").0
+	fit("t", "\"public\".\"t\"", ours, Some(theirs), "copy", true).0
 }
 
 #[test]
@@ -43,7 +44,7 @@ fn a_table_that_fits_has_nothing_against_it() {
 	let same = [("id", "int"), ("note", "varchar(20)")];
 	let found = told(
 		&ours(&same),
-		&theirs(&[("id", "integer"), ("note", "text"), ("more", "text")]),
+		&theirs(&[("id", "integer"), ("note", "text")]),
 	);
 	assert_eq!(found, Found::default());
 }
@@ -61,6 +62,7 @@ fn every_reason_is_told() {
 	]);
 	mine.nullable.insert("maybe".to_string());
 	mine.columns[5].skipped = true;
+	mine.skip.push("secret".to_string());
 	let mut there = theirs(&[
 		("id", "integer"),
 		("name", "text"),
@@ -88,7 +90,7 @@ fn every_reason_is_told() {
 		]
 	);
 	assert_eq!(starts(&found.notes), ["t.maybe"]);
-	let none = fit("t", "x", &mine, None, "copy").0;
+	let none = fit("t", "x", &mine, None, "copy", true).0;
 	assert_eq!(
 		none.problems,
 		["t: the project has no table x. Make it there"]
@@ -128,4 +130,39 @@ fn values_to_try_are_of_the_columns_own_size() {
 	);
 	assert_eq!(values("varchar(3)", "text"), [v("xxx", false)]);
 	assert_eq!(values("bit(3)", "bit(3)"), [v("111", true)]);
+}
+
+/// By its result, not by its cause: a column nothing is copied into is told, unless somebody said so or it fills itself.
+#[test]
+fn a_column_nothing_is_copied_into_is_told() {
+	let mut mine = ours(&[("id", "int"), ("Seen", "text")]);
+	let mut there = theirs(&[
+		("id", "integer"),
+		("Seen", "text"),
+		("hidden", "text"),
+		("made", "text"),
+		("dated", "date"),
+	]);
+	there.columns[3].always = true;
+	there.columns[4].has_default = true;
+	let starts = |list: &[String]| -> Vec<String> {
+		list.iter()
+			.map(|p| p.split(": ").next().unwrap_or("").to_string())
+			.collect()
+	};
+	assert_eq!(
+		starts(&told(&mine, &there).problems),
+		["t.hidden", "t.dated"]
+	);
+	// A copy that runs is not stopped by a column added to the project since.
+	let running = fit("t", "x", &mine, Some(&there), "copy", false).0;
+	assert_eq!(
+		(running.problems.len(), starts(&running.notes)),
+		(0, vec!["t.hidden".to_string(), "t.dated".to_string()])
+	);
+	mine.skip = vec!["HIDDEN".to_string(), "dated".to_string()];
+	assert_eq!(told(&mine, &there), Found::default());
+	// Named nowhere: a slip of the pen, and the column it meant would be copied.
+	mine.skip.push("secrt".to_string());
+	assert!(told(&mine, &there).problems[0].starts_with("skip_columns leaves out t.secrt"));
 }
