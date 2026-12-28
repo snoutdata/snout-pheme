@@ -62,6 +62,27 @@ fn a_column_may_be_left_out_later_and_not_brought_back() {
 	assert_eq!(left_out("t", &less, &all, true), Ok(all));
 }
 
+/// What was copied of it before stays at the target, so the person is told; once, and not of one that never was.
+#[test]
+fn a_column_left_out_later_is_told() {
+	let of = |names: &[&str]| BTreeMap::from([("t".to_string(), with_skipped(names))]);
+	assert_eq!(
+		newly_left_out(&of(&[]), &of(&["secret", "note"])),
+		["t.secret", "t.note"]
+	);
+	assert_eq!(
+		newly_left_out(&of(&["secret"]), &of(&["secret", "note"])),
+		["t.note"]
+	);
+	for (then, now) in [
+		(of(&["secret"]), of(&["secret"])),
+		(of(&["secret"]), of(&[])),
+		(BTreeMap::new(), of(&["secret"])),
+	] {
+		assert!(newly_left_out(&then, &now).is_empty());
+	}
+}
+
 /// Renamed at the source, a column left out stays out in the changes read after it.
 #[test]
 fn a_rename_does_not_bring_a_column_back() {

@@ -589,6 +589,15 @@ SQL
 		start less; people; my -e "insert into users values (5, 'eva', 'S3CRET-six', null)"; people; stop; free less
 		SKIP='{"users":["big"]}' settings less localhost "$ca" users
 		start less; says less 'users.pw was left out by skip_columns'; stop
+		# Left out later: told, once, and what was copied before stays.
+		free less; SKIP='{"users":["pw","big","name"]}' settings less localhost "$ca" users
+		start less; says less 'skip_columns leaves out users.name from now on'
+		my -e "insert into users values (6, 'gil', 'S3CRET-seven', null)"
+		for _ in $(seq 60); do [ "$(count users)" = 5 ] && break; sleep 0.5; done; stop; free less
+		start less; my -e "insert into users values (7, 'hugo', 'S3CRET-eight', null)"
+		for _ in $(seq 60); do [ "$(count users)" = 6 ] && break; sleep 0.5; done; stop
+		[ "$(pg -P null=NULL -c "select string_agg(id || coalesce(name, '-'), ' ' order by id) from users")" = "2bea 3caio 4duda 5eva 6- 7-" ] || fail "users is not as it was, with two rows without a name: $(pg -c 'select * from users order by id')"
+		[ "$(grep -c 'users.name from now on' "$work/less.log")" = 1 ] || fail "told $(grep -c 'users.name from now on' "$work/less.log") times that a column is left out, not once"
 		! grep -l 'S3CRET\|B1GB1G' "$work"/*.log || fail "a value left out is in a log"
 		[ "$(pg -c "select count(*) from pheme.place where position::text ~ 'S3CRET|B1GB1G'")" = 0 ] || fail "a value left out is in the place"
 		[ "$(pg -c "select count(*) from pheme.place where source = 'less'")" = 1 ] || fail "no place to look in"
@@ -680,6 +689,14 @@ SQL
 		settings good localhost "$ca" c_ok; looks good 0; tells good '^Looked at 1 of 1 tables of shop: 0 problems, 0 things .* The copy can start'
 		start good; says good 'first copy done'; looks good 0; stop
 		[ "$(pg -c "select id, name, flag, at, total, kind from c_ok")" = "1|José|t|2026-01-02 03:04:05|9.50|b" ] || fail "c_ok did not arrive as it is"
+		# The project's own second key on the same column would do more than MySQL does. The same one twice does not.
+		my -e "create table c_order (id int primary key); create table c_item (id int primary key, p int, foreign key (p) references c_order (id) on delete cascade); insert into c_order values (1), (2); insert into c_item values (10, 1), (20, 2)"
+		pg -c "create table c_order (id int primary key); create table c_item (id int primary key, p int references c_order on delete cascade, constraint c_second foreign key (p) references c_order on delete set null)"; grants c_order c_item
+		settings second localhost "$ca" c_order,c_item; looks second 1; tells second 'c_item has the foreign key c_second to c_order (on delete set null'; tells second ' 1 problems, '
+		pg -c "alter table c_item drop constraint c_second, add constraint c_twice foreign key (p) references c_order on delete cascade"
+		looks second 0; start second; says second 'first copy done'; my -e "delete from c_order where id = 1"
+		for _ in $(seq 60); do [ "$(count c_order)" = 1 ] && break; sleep 0.5; done; stop
+		[ "$(pg -c "select o.id, i.id from c_order o full join c_item i on i.p = o.id")" = "2|20" ] || fail "a parent's deletion did not come through with the same key twice: $(tail -1 "$work/second.log")"
 		dumps copied; ! cmp -s "$work/after.dump-pg" "$work/copied.dump-pg" || fail "a copy does not show in the dumps, so they prove nothing"
 		echo "11 problems and 3 warnings told at once, both databases the same before and after; what passed was then copied"
 		;;

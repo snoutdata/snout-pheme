@@ -15,17 +15,30 @@ pub enum Charset {
 	Other,
 }
 
-/// By the collation's number in the binlog.
+/// By the collation's number in the binlog: MySQL 8.0's and MariaDB's up to 11.4. MariaDB's `nopad` ones are the ordinary
+/// number and 1024, and from 2048 on each character set has 256 numbers, UTF-8's two first.
 pub fn of_collation(id: u16) -> Charset {
 	match id {
 		0 => Charset::Unsaid,
-		5 | 8 | 15 | 31 | 47 | 48 | 49 | 94 => Charset::Latin1,
+		5 | 8 | 15 | 31 | 47 | 48 | 49 | 94 | 1032 | 1071 => Charset::Latin1,
 		// ascii; binary, which only a column of bytes has; utf8mb3; utf8mb4.
 		11 | 65 | 63 | 33 | 76 | 83 | 192..=215 | 223 | 45 | 46 | 224..=247 | 255..=323 => {
 			Charset::Utf8
 		}
-		// MariaDB's own numbers for its UTF-8 collations; the bytes are still checked to be UTF-8.
-		2048.. => Charset::Utf8,
+		// MariaDB's own; the bytes are still checked to be UTF-8.
+		576..=578
+		| 608..=610
+		| 1035
+		| 1057
+		| 1069
+		| 1070
+		| 1089
+		| 1107
+		| 1216
+		| 1238
+		| 1248
+		| 1270 => Charset::Utf8,
+		2048..=2559 => Charset::Utf8,
 		_ => Charset::Other,
 	}
 }

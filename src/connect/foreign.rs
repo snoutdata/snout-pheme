@@ -85,10 +85,10 @@ impl ForeignKey {
 	}
 }
 
-/// The same keys, in any order.
+/// The same keys, in any order. One that is there twice changes the same rows as once.
 pub fn same_keys(a: &[ForeignKey], b: &[ForeignKey]) -> bool {
 	let within = |a: &[ForeignKey], b: &[ForeignKey]| a.iter().all(|x| b.iter().any(|y| x.same(y)));
-	a.len() == b.len() && within(a, b) && within(b, a)
+	within(a, b) && within(b, a)
 }
 
 /// What the copy has to know of the keys between its tables.
@@ -161,11 +161,12 @@ pub fn look(
 		.iter()
 		.filter(|k| k.acts() && copied(&k.child) && copied(&k.parent))
 		.filter(|k| {
-			// With the source's key on the same columns, the rule that differs was told above.
+			// With no equal of the source's key on the same columns, that it has another rule was told above.
 			let on = |s: &ForeignKey| {
 				s.child == k.child && s.parent == k.parent && s.columns == k.columns
 			};
-			!acting.iter().any(|s| on(s))
+			let missed = |s: &ForeignKey| !target.iter().any(|t| t.same(s));
+			!acting.iter().any(|s| s.same(k) || (on(s) && missed(s)))
 		}) {
 		problems.push(format!(
 			"in the project, {} has the foreign key {} to {} (on delete {}, on update {}), which MySQL's table has not: it would change rows that MySQL keeps. Make the two the same, and start this program again",
@@ -305,6 +306,48 @@ mod tests {
 			key("b", "a", "CASCADE", "RESTRICT"),
 		];
 		assert!(refused(&["a", "b"], &round, &round).contains("in a circle"));
+	}
+
+	/// The project's own second key on the same column does more than MySQL does, though the first is right.
+	#[test]
+	fn a_second_key_on_the_same_column_is_refused() {
+		let tables = names(&["items", "orders"]);
+		let source = [key("items", "orders", "CASCADE", "NO ACTION")];
+		let second = key("items", "orders", "SET NULL", "NO ACTION");
+		for copying in [true, false] {
+			let both = [source[0].clone(), second.clone()];
+			let (_, problems) = look(&tables, &source, &both, "public", copying);
+			assert_eq!(problems.len(), 1, "{problems:?}");
+			assert!(problems[0].contains("would change rows that MySQL keeps"));
+		}
+		// Alone, it is the one key with another rule: told once, by what has to be run.
+		let (_, problems) = look(&tables, &source, &[second], "public", true);
+		assert_eq!(problems.len(), 1, "{problems:?}");
+		assert!(problems[0].contains("need the same key"));
+	}
+
+	/// The same key twice changes the same rows as once, on either side.
+	#[test]
+	fn the_same_key_twice_is_as_good_as_once() {
+		let one = [key("items", "orders", "CASCADE", "NO ACTION")];
+		let twice = [one[0].clone(), one[0].clone()];
+		let other = [key("items", "orders", "SET NULL", "NO ACTION")];
+		let more = [one[0].clone(), other[0].clone()];
+		assert!(same_keys(&twice, &one) && same_keys(&one, &twice));
+		for (a, b) in [
+			(&one[..], &other[..]),
+			(&one, &more),
+			(&more, &one),
+			(&one, &[]),
+			(&[], &one),
+		] {
+			assert!(!same_keys(a, b), "{a:?} {b:?}");
+		}
+		assert!(
+			look(&names(&["items", "orders"]), &one, &twice, "public", true)
+				.1
+				.is_empty()
+		);
 	}
 
 	#[test]

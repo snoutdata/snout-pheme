@@ -169,8 +169,8 @@ It says how far behind each server and each destination is, and why one is waiti
 | `mysql` (a source) | `host`, `port`, `database`, `tables`, `server_id`, `tls`, `zero_dates`, `skip_columns`, `ca_certificate` | `username`, `password` |
 
 A `mysql` source reads text in `utf8mb4`, `utf8mb3`, `ascii` and `latin1`, which MySQL takes as Windows-1252. `skip_columns` names,
-by table, columns that are never read: `{"users": ["password"]}`. A column of the table's key cannot be left out. Started from a settings
-file, a first copy does not begin while a column of the project would stay empty: name it there too if it is the project's own.
+by table, columns that are never read: `{"users": ["password"]}`. A column of the table's key cannot be left out. Left out later, on a copy
+that runs, a column is not written any more, and the values already copied stay until you clear them. Started from a settings file, a first copy does not begin while a column of the project would stay empty: name it there too if it is the project's own.
 The login has to be able to read the whole of each table (`grant select on shop.*`): MySQL hides the columns it may not read, so
 Pheme stops and names the grant that is missing.
 

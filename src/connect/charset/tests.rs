@@ -37,4 +37,18 @@ fn collations_by_number() {
 		assert_eq!(of_collation(other), Charset::Other, "{other}");
 	}
 	assert_eq!(of_collation(0), Charset::Unsaid);
+	// MariaDB's own, as 10.6.28 and 11.4.14 number them: nopad ones are the ordinary number and 1024.
+	for latin1 in [1032, 1071] {
+		assert_eq!(of_collation(latin1), Charset::Latin1, "{latin1}");
+	}
+	for utf8 in [
+		576, 577, 578, 608, 609, 610, 1035, 1057, 1069, 1070, 1089, 1107, 1216, 1238, 1248, 1270,
+		2048, 2247, 2503,
+	] {
+		assert_eq!(of_collation(utf8), Charset::Utf8, "{utf8}");
+	}
+	// big5, latin2, ucs2 and utf32 with nopad; ucs2, utf16 and utf32 of uca1400.
+	for other in [1025, 1033, 1059, 1084, 2560, 2816, 3271] {
+		assert_eq!(of_collation(other), Charset::Other, "{other}");
+	}
 }

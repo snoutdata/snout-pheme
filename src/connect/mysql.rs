@@ -1052,6 +1052,12 @@ impl MySqlSource {
 				then.database, then.schema, now.database, now.schema
 			)));
 		}
+		let out = saved
+			.as_ref()
+			.map_or(Vec::new(), |p| newly_left_out(&p.tables, &now));
+		if !out.is_empty() {
+			tracing::warn!(connector = %self.id, "skip_columns leaves out {} from now on. The values copied before stay where they are until you clear them there", out.join(", "));
+		}
 		let copying = saved.as_ref().is_none_or(|p| p.copying);
 		self.fed(&link, &now, copying).await?;
 		let foreign = self.foreign(&mut link, &mut conn, &now, copying).await?;
@@ -2627,6 +2633,21 @@ fn resume(p: BinlogPosition, now: BTreeMap<String, Table>) -> Result<BinlogPosit
 		tables.insert(name, table);
 	}
 	Ok(BinlogPosition { tables, ..p })
+}
+
+/// The columns that are left out now and were carried until here.
+fn newly_left_out(then: &BTreeMap<String, Table>, now: &BTreeMap<String, Table>) -> Vec<String> {
+	let mut out = Vec::new();
+	for (name, today) in now {
+		let was = then.get(name).map_or(&[][..], |t| &t.columns);
+		let carried = |n: &str| was.iter().any(|c| !c.skipped && same_name(&c.name, n));
+		let left = today
+			.columns
+			.iter()
+			.filter(|c| c.skipped && carried(&c.name));
+		out.extend(left.map(|c| format!("{name}.{}", c.name)));
+	}
+	out
 }
 
 /// The columns a table had, with what the settings leave out now. A column that was left out has no values in the
