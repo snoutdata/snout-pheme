@@ -37,7 +37,7 @@ door() {
 }
 pg_ready() { for _ in $(seq 60); do docker exec "$run-pg" pg_isready -q -h 127.0.0.1 -U postgres && return 0; sleep 0.5; done; fail "Postgres did not start"; }
 
-(cd "$stack" && cargo build -q -p snout-pheme --bin snout-pheme)
+[ -n "${PHEME_BIN:-}" ] || (cd "$stack" && cargo build -q -p snout-pheme --bin snout-pheme)
 bin="${PHEME_BIN:-${CARGO_TARGET_DIR:-$stack/target}/debug/snout-pheme}"
 
 mkdir "$work/tls"
@@ -56,8 +56,8 @@ mkdir "$work/tls"
 )
 chmod 755 "$work" "$work/tls"
 if [ -n "${PHEME_ROUTER:-}" ]; then export PHEME_TEST_TARGET_CA="$work/tls/ca.pem"; else export PHEME_TEST_NO_TLS=1; fi
-docker run -d --name "$run-pg" -p 127.0.0.1::5432 -p 127.0.0.1::6432 -e POSTGRES_PASSWORD=pw postgres:19 -c wal_level=logical -c max_prepared_transactions=64 >/dev/null
-docker run -d --name "$run-my" -p 127.0.0.1::3306 -v "$work/tls:/tls:ro" -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=shop mysql:8.0 \
+docker run -d --name "$run-pg" --memory 1g -p 127.0.0.1::5432 -p 127.0.0.1::6432 -e POSTGRES_PASSWORD=pw postgres:19 -c wal_level=logical -c max_prepared_transactions=64 >/dev/null
+docker run -d --name "$run-my" --memory 1500m -p 127.0.0.1::3306 -v "$work/tls:/tls:ro" -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=shop mysql:8.0 \
 	--ssl-ca=/tls/ca.pem --ssl-cert=/tls/cert.pem --ssl-key=/tls/key.pem >/dev/null
 pg_ready
 for _ in $(seq 120); do my -e 'select 1' >/dev/null 2>&1 && break; sleep 1; done
@@ -557,7 +557,7 @@ SQL
 		}
 		settings latin localhost "$ca" old,byname
 		start latin; says latin 'first copy done'; texts 255
-		my -e "call bytes(1000); update byname set name = concat('é', n) where n % 7 = 0; delete from byname where n % 11 = 0"; texts 510
+		my -e "call bytes(1000); update byname set name = concat('é', n) where n % 7 = 0; delete from byname where n % 11 = 0; update byname set n = n + 100000 where n % 3 = 0"; texts 510
 		# Written in latin1 and read after the table is utf8mb4: only the binlog says which is which.
 		stop; free latin
 		# (MySQL refuses CONVERT TO for a latin1 enum with an accent in a label, so that one stays.)
