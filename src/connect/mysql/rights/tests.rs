@@ -1,5 +1,6 @@
 use mysql_async::consts::ColumnType::*;
 
+use super::super::follow::check_columns;
 use super::*;
 
 /// A login's grant is narrowed after the copy: MySQL shows it one column less, the binlog still carries every one by its
