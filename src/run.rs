@@ -28,6 +28,8 @@ use crate::turns::Turns;
 
 /// The home node's name in every log, whether or not the project is split.
 pub const HOME: &str = "home";
+/// How often the core looks whether its connection to the home still stands.
+const LOOK_AT_HOME: Duration = Duration::from_secs(1);
 const CATALOG_EVERY: Duration = Duration::from_secs(30);
 /// How soon after a reader asks (`NodeReader::catalog_now`) the catalog is read again: often enough to find a
 /// readdressed node in seconds, never a read per failed connection.
@@ -287,6 +289,22 @@ async fn home_database(database: &Database) -> tokio_postgres::Client {
 	}
 }
 
+/// The home's connection, made again whenever it has ended: Postgres ends every one of them when it restarts, and when one of its
+/// processes dies. Without it no place is saved any more, so no batch counts as delivered.
+async fn keep_connected(db: Arc<Mutex<tokio_postgres::Client>>, database: Database) {
+	let mut look = tokio::time::interval(LOOK_AT_HOME);
+	loop {
+		look.tick().await;
+		if !db.lock().await.is_closed() {
+			continue;
+		}
+		tracing::warn!("the connection to the project's database ended; it is made again");
+		let made = home_database(&database).await;
+		*db.lock().await = made;
+		tracing::info!("connected to the project's database again");
+	}
+}
+
 /// A log that waits for its credentials: how a core starts when its host gives them (the host writes them once it has made
 /// the container), so said, not warned; the status says it, and a wait that lasts is for whoever watches the status.
 fn waits_for_credentials(why: &str) -> bool {
@@ -379,6 +397,7 @@ pub async fn run(cfg: CoreConfig) -> Result<(), String> {
 	let shape_now = cluster::read(&home).await.unwrap_or_default();
 	let lease = Arc::new(Lease::start(&home, &cfg.database, &cfg.data_dir).await?);
 	let db = Arc::new(Mutex::new(home));
+	tokio::spawn(keep_connected(db.clone(), cfg.database.clone()));
 	let s3 = S3::new(
 		cfg.s3_bucket.clone(),
 		cfg.s3_region.clone(),
