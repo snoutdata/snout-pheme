@@ -17,6 +17,7 @@ use serde::Deserialize;
 use sha2::Sha256;
 
 use crate::api_types::ConnectorSpec;
+use crate::causes::in_full;
 use crate::connect::address;
 use crate::connect::deliver::{Cause, Destination, Progress, Refusal};
 use crate::connect::order::stages;
@@ -144,11 +145,13 @@ impl Webhook {
 		for (name, value) in &self.headers {
 			request = request.header(name, value);
 		}
-		let response = request
-			.body(body)
-			.send()
-			.await
-			.map_err(|e| Refusal::outage(format!("POST {}: {}", self.shown, chain(e))))?;
+		let response = request.body(body).send().await.map_err(|e| {
+			Refusal::outage(format!(
+				"POST {}: {}",
+				self.shown,
+				in_full(&e.without_url())
+			))
+		})?;
 		let status = response.status();
 		if status.is_success() {
 			return Ok(());
@@ -208,19 +211,6 @@ impl Destination for Webhook {
 	fn one_by_one(&mut self, events: &[String]) -> bool {
 		self.progress.one_by_one(events)
 	}
-}
-
-/// A request's error with its causes (where a refused address is said), without the URL reqwest puts in.
-fn chain(e: reqwest::Error) -> String {
-	let e = e.without_url();
-	let mut text = e.to_string();
-	let mut source = std::error::Error::source(&e);
-	while let Some(cause) = source {
-		text.push_str(": ");
-		text.push_str(&cause.to_string());
-		source = cause.source();
-	}
-	text
 }
 
 /// What a status is about. Only an answer that can only mean these events counts as a refusal of

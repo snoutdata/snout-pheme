@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::api_types::{Ack, Batch, ChildStatus, SetAside};
+use crate::causes::in_full;
 use crate::connect::source_link::SourceLink;
 
 /// Why a call to the core did not succeed.
@@ -83,7 +84,7 @@ impl CoreClient {
 		request: reqwest::RequestBuilder,
 		timeout: Duration,
 	) -> Result<Option<T>, CoreError> {
-		let away = |e: reqwest::Error| CoreError::Away(format!("the core: {e}"));
+		let away = |e: reqwest::Error| CoreError::Away(format!("the core: {}", in_full(&e)));
 		let mut response = request
 			.bearer_auth(&self.token)
 			.timeout(timeout)

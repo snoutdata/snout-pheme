@@ -11,6 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::sync::Mutex;
 
+use crate::causes::in_full;
 use crate::event::now_micros;
 use crate::sigv4::{self, Credentials};
 
@@ -47,9 +48,20 @@ impl S3 {
 		endpoint: Option<String>,
 		credentials_file: PathBuf,
 	) -> S3 {
+		S3::within(bucket, region, endpoint, credentials_file, TIMEOUT)
+	}
+
+	/// As `new`, with a time limit of its own for each request.
+	pub(crate) fn within(
+		bucket: String,
+		region: String,
+		endpoint: Option<String>,
+		credentials_file: PathBuf,
+		timeout: Duration,
+	) -> S3 {
 		S3 {
 			http: reqwest::Client::builder()
-				.timeout(TIMEOUT)
+				.timeout(timeout)
 				.build()
 				.unwrap_or_default(),
 			bucket,
@@ -156,10 +168,7 @@ impl S3 {
 				request = request.header(k, v);
 			}
 		}
-		request
-			.send()
-			.await
-			.map_err(|e| S3Error::Http(e.to_string()))
+		request.send().await.map_err(|e| S3Error::Http(in_full(&e)))
 	}
 
 	async fn check(response: reqwest::Response) -> Result<reqwest::Response, S3Error> {
@@ -190,7 +199,7 @@ impl S3 {
 			response
 				.bytes()
 				.await
-				.map_err(|e| S3Error::Http(e.to_string()))?,
+				.map_err(|e| S3Error::Http(in_full(&e)))?,
 		))
 	}
 
@@ -226,7 +235,7 @@ impl S3 {
 			let xml = response
 				.text()
 				.await
-				.map_err(|e| S3Error::Http(e.to_string()))?;
+				.map_err(|e| S3Error::Http(in_full(&e)))?;
 			for contents in tags(&xml, "Contents") {
 				let Some(key) = tags(&contents, "Key").into_iter().next() else {
 					continue;

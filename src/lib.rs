@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod api_types;
+pub mod causes;
 pub mod cluster;
 pub mod config;
 pub mod connect;
