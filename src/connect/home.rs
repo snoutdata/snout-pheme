@@ -51,12 +51,7 @@ impl Home {
 		match self {
 			Home::Core(core) => deliver::report(core, source, state, detail, attempts).await,
 			Home::Place(target) => {
-				let state = match state {
-					ChildState::Live => "live",
-					ChildState::Retrying => "retrying",
-					ChildState::Waiting => "waiting",
-					ChildState::Stopped => "stopped",
-				};
+				let state = state.word();
 				tracing::info!(source, state, detail = detail.as_deref(), "state");
 				if let Err(e) = target.say(state, detail.as_deref()).await {
 					tracing::warn!(source, error = %e, "writing the state to the project");

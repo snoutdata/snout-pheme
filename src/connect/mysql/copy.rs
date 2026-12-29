@@ -167,6 +167,7 @@ impl MySqlSource {
 			}
 			_ => self.save(link, &at, before).await?,
 		}
+		self.well(true).await;
 		let commit_time = rfc3339_micros(now_micros());
 		let mut seq: u32 = 0;
 		// A page is sent once the next one is read, so the last page carries the finished position.
@@ -399,7 +400,7 @@ impl MySqlSource {
 			match self.told(link, &body).await {
 				Err(Stop::Retry(e)) => why = e,
 				ended => {
-					self.live().await;
+					self.well(is_copying(&body.position)).await;
 					return ended;
 				}
 			}

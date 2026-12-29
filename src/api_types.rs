@@ -41,6 +41,8 @@ pub struct SetAside {
 #[serde(rename_all = "lowercase")]
 pub enum ChildState {
 	Live,
+	/// A source's first copy is under way.
+	Copying,
 	Retrying,
 	/// Nothing to call with yet (an SQS connector before the host has written its credentials): it tries
 	/// again by itself, and says why it waits.
@@ -48,6 +50,19 @@ pub enum ChildState {
 	/// Stopped with a message that needs a person (a source's value that does not fit, a setting
 	/// refused): the child does not go on by itself.
 	Stopped,
+}
+
+impl ChildState {
+	/// As the status and `pheme.place` say it.
+	pub fn word(self) -> &'static str {
+		match self {
+			ChildState::Live => "live",
+			ChildState::Copying => "copying",
+			ChildState::Retrying => "retrying",
+			ChildState::Waiting => "waiting",
+			ChildState::Stopped => "stopped",
+		}
+	}
 }
 
 /// `POST /v1/connectors/{id}/status`.
@@ -224,9 +239,10 @@ pub struct ConnectorStatus {
 	pub delay_ms: Option<u64>,
 	pub set_aside: u64,
 	pub attempts: u32,
-	/// Rows its first copies have delivered, every node and table (the stuck-copy alert reads it).
-	#[serde(default)]
-	pub copied_rows: u64,
+	/// Rows its first copies have delivered, every node and table (the stuck-copy alert reads it). None: a source, whose
+	/// rows its destinations count; 0 would be read as a copy that sends nothing.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub copied_rows: Option<u64>,
 	/// How long ago the oldest change it has not delivered was stored, which is what retention counts from (a
 	/// change may be far older than its storing: `delay_ms`). 0: nothing stored waits for it. None: not known, or
 	/// a first copy is being made, whose changes retention keeps. Past any retention when some are gone already.
@@ -237,6 +253,17 @@ pub struct ConnectorStatus {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_source_gives_no_count_of_rows_copied() {
+		let source = ConnectorStatus {
+			state: ChildState::Copying.word().to_string(),
+			..ConnectorStatus::default()
+		};
+		let said = serde_json::to_value(&source).unwrap();
+		assert_eq!(said["state"], "copying");
+		assert!(said.get("copied_rows").is_none(), "{said}");
+	}
 
 	// The way through the core's API: a batch with a float8 and a 30-digit JSON number, as the
 	// core serves it and a connector reads it, keeps every digit (serde_json arbitrary_precision), and the one

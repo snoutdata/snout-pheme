@@ -718,3 +718,20 @@ fn an_unknown_event_is_not_passed_over() {
 	assert!(check_unknown(166, 0).is_err());
 	assert!(check_unknown(200, 0).is_err());
 }
+
+/// A source's word in its first copy, as the core and `pheme.place` say it.
+#[test]
+fn a_first_copy_is_told_apart_from_following() {
+	assert_eq!(ChildState::Copying.word(), "copying");
+	assert_eq!(
+		serde_json::to_value(ChildState::Copying).unwrap(),
+		serde_json::json!("copying")
+	);
+	assert!(is_copying(
+		&serde_json::json!({ "file": "b.1", "copying": true })
+	));
+	assert!(!is_copying(
+		&serde_json::json!({ "file": "b.1", "copying": false })
+	));
+	assert!(!is_copying(&serde_json::json!({ "file": "b.1" })));
+}

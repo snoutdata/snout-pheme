@@ -901,13 +901,18 @@ impl Door {
 	}
 }
 
+/// Whether a source's place says that its first copy is not done.
+pub fn is_copying(saved: &Value) -> bool {
+	saved.get("copying") == Some(&Value::Bool(true))
+}
+
 /// Whether a saved place says that every one of these tables is of its own first copy, and that this copy is not done.
 fn ours(saved: Option<&Value>, tables: &[(String, String)]) -> bool {
 	let Some(saved) = saved else {
 		return false;
 	};
 	let tied = saved.get("tied").and_then(Value::as_array);
-	saved.get("copying") == Some(&Value::Bool(true))
+	is_copying(saved)
 		&& tied.is_some_and(|tied| tables.iter().all(|(t, _)| tied.iter().any(|x| x == t)))
 }
 

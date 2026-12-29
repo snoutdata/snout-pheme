@@ -1113,12 +1113,7 @@ impl Connector {
 		}
 		st.child = status.clone();
 		if matches!(st.phase, Phase::Live) {
-			let label = match status.state {
-				ChildState::Live => "live",
-				ChildState::Retrying => "retrying",
-				ChildState::Waiting => "waiting",
-				ChildState::Stopped => "stopped",
-			};
+			let label = status.state.word();
 			let db = self.db.lock().await;
 			positions::set_state(&db, &self.cfg.id, label, status.detail.as_deref())
 				.await
@@ -1283,7 +1278,7 @@ impl Connector {
 			delay_ms: oldest.map(|t| ((now_micros() - t).max(0) / 1000) as u64),
 			set_aside,
 			attempts,
-			copied_rows,
+			copied_rows: Some(copied_rows),
 			oldest_stored_ms: oldest_stored
 				.map(|t| t.map_or(0, |t| ((now_micros() - t) / 1000).max(1) as u64)),
 		};
@@ -1419,11 +1414,12 @@ fn shown_state(
 	held: Option<String>,
 	child: &ChildStatus,
 ) -> (String, Option<String>) {
-	let childs = || match child.state {
-		ChildState::Live => ("live".to_string(), None),
-		ChildState::Retrying => ("retrying".to_string(), child.detail.clone()),
-		ChildState::Waiting => ("waiting".to_string(), child.detail.clone()),
-		ChildState::Stopped => ("stopped".to_string(), child.detail.clone()),
+	let childs = || {
+		let detail = child
+			.detail
+			.clone()
+			.filter(|_| child.state != ChildState::Live);
+		(child.state.word().to_string(), detail)
 	};
 	match phase {
 		// Looked at again all the same: the row may be made smaller.

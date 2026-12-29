@@ -81,12 +81,12 @@ impl Board {
 				{
 					connectors.push(ConnectorStatus {
 						id: id.clone(),
-						state: format!("{:?}", child.state).to_lowercase(),
+						state: child.state.word().to_string(),
 						detail: child.detail.clone(),
 						delay_ms: None,
 						set_aside: 0,
 						attempts: child.attempts,
-						copied_rows: 0,
+						copied_rows: None,
 						oldest_stored_ms: None,
 					});
 				}

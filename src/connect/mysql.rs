@@ -53,7 +53,7 @@ use crate::connect::home::{Home, Link};
 use crate::connect::mysql_statement::{self, Change, Statement, Step, Where};
 use crate::connect::mysql_value::{Column, Misfit, binlog_to_json, to_json};
 use crate::connect::parse;
-use crate::connect::place::{PLACE_COPY_AGAIN, Target, dies_at};
+use crate::connect::place::{PLACE_COPY_AGAIN, Target, dies_at, is_copying};
 use crate::connect::settings::Private;
 use crate::connect::source_link::LinkError;
 use crate::connect::steps::Steps;
@@ -711,7 +711,22 @@ impl MySqlSource {
 		self.steps.within(STEP_WITHIN);
 		let mut link = self.home.link(&self.id).await?;
 		let mut conn = self.connect().await?;
-		check_binlog(&mut conn, &self.settings.database).await?;
+		if let Err(stop) = check_binlog(&mut conn, &self.settings.database).await {
+			return Err(match stop {
+				// It was followed before, so its binlog was on: a server on its way up or down, not a setting to change.
+				Stop::Stopped(why)
+					if why == NO_BINLOG
+						&& link
+							.position()
+							.await?
+							.position
+							.is_some_and(|p| !p.is_null()) =>
+				{
+					Stop::Retry(why)
+				}
+				stop => stop,
+			});
+		}
 		self.fold = folds(&mut conn).await?;
 		let now = self.load_tables(&mut conn, &BTreeMap::new()).await?;
 		let place = link.position().await?;
@@ -814,8 +829,19 @@ impl MySqlSource {
 	}
 
 	async fn live(&self) {
+		self.well(false).await;
+	}
+
+	/// Nothing is the matter: it copies, or follows. Said again after each failure, or the failure stays the last word for as long
+	/// as a first copy takes.
+	async fn well(&self, copying: bool) {
+		let state = if copying {
+			ChildState::Copying
+		} else {
+			ChildState::Live
+		};
 		self.home
-			.report(&self.id, ChildState::Live, self.note.clone(), 0)
+			.report(&self.id, state, self.note.clone(), 0)
 			.await;
 	}
 
@@ -1168,7 +1194,7 @@ impl MySqlSource {
 			let (status, why) = match link.push(body).await {
 				Ok(()) => {
 					if attempts > 0 {
-						self.live().await;
+						self.well(is_copying(&body.position)).await;
 					}
 					return Ok(());
 				}
@@ -1352,16 +1378,26 @@ fn went_back(here: &BinlogPosition, lsn: u64, above: u64) -> String {
 	)
 }
 
+const NO_BINLOG: &str = "MySQL shows no binary log position: is the binary log on (log_bin)?";
+const READER: &str = "the MySQL server at this address is read-only and has no binary log, as the reader of a cluster. Pheme follows the writer: after a failover the address leads to it again by itself; if it does not, use the writer's address";
+
 async fn binlog_status(conn: &mut Conn) -> Result<Row, Stop> {
 	let status: Option<Row> = match conn.query_first("show binary log status").await {
 		Ok(row) => row,
 		Err(_) => conn.query_first("show master status").await?,
 	};
-	status.ok_or_else(|| {
-		Stop::Stopped(
-			"MySQL shows no binary log position: is the binary log on (log_bin)?".to_string(),
-		)
-	})
+	if let Some(row) = status {
+		return Ok(row);
+	}
+	// While a cluster changes its writer, its address leads to the old one for a moment, which is a reader by then.
+	let reader: Result<Option<Option<u8>>, _> = conn
+		.query_first("select @@global.innodb_read_only or @@global.read_only")
+		.await;
+	match reader {
+		Ok(Some(Some(1..))) => Err(Stop::Retry(READER.to_string())),
+		Ok(_) | Err(mysql_async::Error::Server(_)) => Err(Stop::Stopped(NO_BINLOG.to_string())),
+		Err(e) => Err(e.into()),
+	}
 }
 
 /// The binlog's end now: its file and offset.

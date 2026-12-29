@@ -2,7 +2,7 @@
 # Pheme started from a settings file, end to end on this machine: MySQL 8.0 with a certificate from an authority made
 # here, Postgres 19 as the project, owned by a login that is no superuser, and Pheme as a debug build. Triggers in MySQL journal every change, triggers in Postgres every
 # change that arrives, and the two journals are compared, change by change, with the final rows.
-#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points latin1 skip check rights narrowed remove]
+#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points latin1 skip check rights narrowed remove hiccup reader]
 # PHEME_ROUTER=<a snout-lepis image>: the program reaches Postgres through that router over TLS, its certificate checked, as it
 # does a project; a router restarts in the middle too.
 # PHEME_BIN=<another debug build>: to see that a build with a fault in it does not pass.
@@ -10,7 +10,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; stack="$(cd "$here/.." && pwd)"
 . "$stack/scripts/absent.sh"
-steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points latin1 skip check rights narrowed remove); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
+steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points latin1 skip check rights narrowed remove hiccup reader); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
 run="pheme-private-$$"; work="$(mktemp -d "${TMPDIR:-/tmp}/pheme-private.XXXXXX")"; pheme=; first=; far=
 export PHEME_TEST_PRIVATE_DESTINATIONS=1
 cleanup() {
@@ -57,11 +57,14 @@ mkdir "$work/tls"
 chmod 755 "$work" "$work/tls"
 if [ -n "${PHEME_ROUTER:-}" ]; then export PHEME_TEST_TARGET_CA="$work/tls/ca.pem"; else export PHEME_TEST_NO_TLS=1; fi
 docker run -d --name "$run-pg" --memory 1g -p 127.0.0.1::5432 -p 127.0.0.1::6432 -e POSTGRES_PASSWORD=pw postgres:19 -c wal_level=logical -c max_prepared_transactions=64 >/dev/null
-docker run -d --name "$run-my" --memory 1500m -p 127.0.0.1::3306 -v "$work/tls:/tls:ro" -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=shop mysql:8.0 \
+# A port of its own, since MySQL restarts in the middle and must come back at the same one.
+my_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+mkdir -p "$work/conf"
+docker run -d --name "$run-my" --memory 1500m -p "127.0.0.1:$my_port:3306" -v "$work/tls:/tls:ro" -v "$work/conf:/etc/mysql/conf.d:ro" -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=shop mysql:8.0 \
 	--ssl-ca=/tls/ca.pem --ssl-cert=/tls/cert.pem --ssl-key=/tls/key.pem >/dev/null
 pg_ready
 for _ in $(seq 120); do my -e 'select 1' >/dev/null 2>&1 && break; sleep 1; done
-door; my_port="$(port "$run-my" 3306/tcp)"
+door
 echo phemepw >"$work/my.pw"; echo copypw >"$work/pg.pw"
 my <<'SQL'
 create user pheme identified by 'phemepw' require ssl;
@@ -150,7 +153,7 @@ same() {
 		[ -n "$bad" ] || return 0
 		sleep 0.5
 	done
-	for t in $bad; do diff "$work/$t.my" "$work/$t.pg" | head -5; done
+	for t in $bad; do diff "$work/$t.my" "$work/$t.pg" | head -5 || true; done
 	fail "not the same on both sides:$bad"
 }
 # A parent <name>p and its child <name>c, on delete cascade, on both sides: 5,000 and 40,000 rows in MySQL.
@@ -243,6 +246,63 @@ PY
 		echo "the program was killed $kills times, its connection cut $cuts times"
 		[ -n "$ok" ] || fail "not every change arrived exactly once and in order"
 		stop
+		;;
+	hiccup)
+		my -e "set cte_max_recursion_depth = 200000; create table many (id int primary key, note varchar(200));
+			insert into many with recursive g(i) as (select 1 union all select i + 1 from g where i < 200000) select i, repeat('x', 200) from g"
+		pg -c "create table many (id int primary key, note text)"; grants many
+		settings hiccup localhost "$ca" many
+		word() { pg -c "select coalesce(state, 'none') || ' ' || coalesce(position -> 'copied' ->> 'rows', '0') from pheme.place where source = 'hiccup'"; }
+		# until <a word>, its rows past $2
+		until_word() {
+			for _ in $(seq 150); do
+				now="$(word)"; [ "${now% *}" = "$1" ] && [ "${now#* }" -gt "$2" ] && return 0
+				! grep -q 'first copy done' "$work/hiccup.log" || fail "the copy ended, and the status never said $1 past row $2; it says $now"
+				sleep 0.1
+			done
+			fail "the status says $now, and not $1 past row $2"
+		}
+		start hiccup; says hiccup '"message":"first copy"'; until_word copying 0; before="${now#* }"
+		for id in $(my -e "select id from information_schema.processlist where user = 'pheme'"); do my -e "kill $id" 2>/dev/null || true; done
+		says hiccup '"state":"retrying"'
+		until_word copying "$before"
+		echo "its connections to MySQL cut at row $before: retrying, then copying again, now at row ${now#* }"
+		says hiccup 'first copy done'
+		for _ in $(seq 40); do now="$(word)"; [ "${now% *}" = live ] && break; sleep 0.5; done
+		[ "${now% *}" = live ] || fail "the copy is done, and the status says $now"
+		stop; [ "$(count many)" = 200000 ] || fail "$(count many) of 200000 rows"
+		;;
+	reader)
+		pair t7; pair t8
+		settings reader localhost "$ca" t7; settings fresh localhost "$ca" t8
+		# MySQL again on the same rows, with these options.
+		again() {
+			printf '%s\n' '[mysqld]' "$@" >"$work/conf/again.cnf"
+			docker restart -t 60 "$run-my" >/dev/null
+			for _ in $(seq 120); do my -e 'select 1' >/dev/null 2>&1 && return 0; sleep 0.5; done
+			fail "MySQL did not come back with: $*"
+		}
+		told() {
+			for _ in $(seq 150); do
+				now="$(pg -c "select state || ': ' || coalesce(detail, '') from pheme.place where source = 'reader'")"
+				[[ "$now" == $1 ]] && return 0
+				sleep 0.5
+			done
+			fail "the status says $now, and not $1"
+		}
+		start reader; says reader 'first copy done'; told 'live: '
+		n=1
+		for how in innodb-read-only=1 ''; do
+			again skip-log-bin $how
+			if [ -n "$how" ]; then told 'retrying: the MySQL server at this address is read-only*'; else told 'retrying: MySQL shows no binary log position*'; fi
+			# One that has followed nothing yet is told to turn the binlog on.
+			if [ -z "$how" ]; then first=$pheme; start fresh; says fresh '"state":"stopped"'; stop; pheme=$first; first=; fi
+			again; n=$((n + 1)); my -e "insert into t7 values ($n)"
+			# Soon after a failure before it, a try waits up to a minute.
+			told 'live: '; same t7
+		done
+		! grep -q '"state":"stopped"' "$work/reader.log" || fail "it stopped for good"
+		stop; echo "MySQL without a binlog for a while, read-only and not: it waited, and went on by itself when the writer was back"
 		;;
 	second)
 		pair t2
