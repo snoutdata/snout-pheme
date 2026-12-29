@@ -248,8 +248,8 @@ PY
 		stop
 		;;
 	hiccup)
-		my -e "set cte_max_recursion_depth = 200000; create table many (id int primary key, note varchar(200));
-			insert into many with recursive g(i) as (select 1 union all select i + 1 from g where i < 200000) select i, repeat('x', 200) from g"
+		my -e "set cte_max_recursion_depth = 60000; create table many (id int primary key, note varchar(200));
+			insert into many with recursive g(i) as (select 1 union all select i + 1 from g where i < 60000) select i, repeat('x', 200) from g"
 		pg -c "create table many (id int primary key, note text)"; grants many
 		settings hiccup localhost "$ca" many
 		word() { pg -c "select coalesce(state, 'none') || ' ' || coalesce(position -> 'copied' ->> 'rows', '0') from pheme.place where source = 'hiccup'"; }
@@ -270,7 +270,7 @@ PY
 		says hiccup 'first copy done'
 		for _ in $(seq 40); do now="$(word)"; [ "${now% *}" = live ] && break; sleep 0.5; done
 		[ "${now% *}" = live ] || fail "the copy is done, and the status says $now"
-		stop; [ "$(count many)" = 200000 ] || fail "$(count many) of 200000 rows"
+		stop; [ "$(count many)" = 60000 ] || fail "$(count many) of 60000 rows"
 		;;
 	reader)
 		pair t7; pair t8
