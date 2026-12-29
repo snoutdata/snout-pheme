@@ -871,6 +871,13 @@ impl NodeLog {
 		shipped
 	}
 
+	/// Where the last closed segment ends before the one that holds `p`.
+	pub async fn closed_before(&self, p: Position) -> Position {
+		let inner = self.inner.lock().await;
+		let mut before = inner.local.range(..p).rev().map(|(_, s)| s.last);
+		before.find(|last| *last < p).unwrap_or(Position::ZERO)
+	}
+
 	/// The last position in object storage.
 	pub fn shipped(&self) -> Position {
 		*self.shipped.borrow()

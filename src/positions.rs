@@ -402,13 +402,13 @@ pub async fn source_position(
 pub async fn save_source_position(
 	db: &Client,
 	connector: &str,
-	position: &Value,
+	position: &str,
 	lsn: &str,
 ) -> DbResult<()> {
 	db.execute(
-		"insert into snout_pheme.source_position (connector, position, lsn) values ($1, $2, $3)
+		"insert into snout_pheme.source_position (connector, position, lsn) values ($1, $2::text::jsonb, $3)
 		 on conflict (connector) do update set position = excluded.position, lsn = excluded.lsn, updated_at = now()",
-		&[&connector, position, &lsn],
+		&[&connector, &position, &lsn],
 	)
 	.await
 	.map(|_| ())

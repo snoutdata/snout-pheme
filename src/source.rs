@@ -6,12 +6,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::api_types::{SourceEvents, SourcePosition};
 use crate::event::{Event, Position, Source};
-use crate::log::NodeLog;
+use crate::log::{LogError, NodeLog};
 use crate::positions;
 
 /// Why a source's push was not taken.
@@ -95,10 +94,12 @@ pub type SourceSlot = Arc<tokio::sync::OnceCell<Arc<SourceFeed>>>;
 /// What a source is told while its log is not open yet: come back (a 503, which a source retries).
 pub const NOT_OPEN: &str = "the core has not opened this source's log yet; its status says why";
 
-/// Where the source goes on from, in its own words, and as 16 hex digits.
-type Place = (Value, String);
+/// Where the source goes on from, in its own words (JSON, as text: a `Value` takes ten times the room, and it names every column of
+/// every table), and as 16 hex digits.
+type Place = (String, String);
 
-/// Resume points that wait until the changes before them are in object storage, each by the last of those changes.
+/// Resume points that wait until the changes before them are in object storage, each by the last of those changes. One a segment of
+/// the log: only whole segments are stored, and while storage does not answer a source may send thousands of pushes a second.
 #[derive(Default)]
 struct Places(BTreeMap<Position, Place>);
 
@@ -114,6 +115,32 @@ impl Places {
 		self.0.split_off(&appended);
 		self.0.insert(appended, place);
 		None
+	}
+
+	/// Append a push whose last change is `last`, and note where the source goes on from after it.
+	async fn append(
+		&mut self,
+		log: &NodeLog,
+		events: Vec<Event>,
+		last: Position,
+		place: Place,
+	) -> Result<(), LogError> {
+		let before = self.0.insert(last, place);
+		if let Err(e) = log.append(events).await {
+			match before {
+				Some(was) => {
+					self.0.insert(last, was);
+				}
+				None => {
+					self.0.remove(&last);
+				}
+			}
+			return Err(e);
+		}
+		// It takes over from the places before it in the same segment, whether this push is new or a repeat.
+		let segment = log.closed_before(last).await;
+		self.0.retain(|p, _| *p <= segment || *p >= last);
+		Ok(())
 	}
 
 	/// The newest place whose changes are all stored, once `shipped` is.
@@ -168,7 +195,7 @@ impl SourceFeed {
 		if events.is_empty() {
 			// Held until it is saved: a shipment that ends meanwhile saves its place before or after this one, not over it.
 			let mut pending = self.pending.lock().await;
-			let place = (body.position, body.lsn);
+			let place = (body.position.to_string(), body.lsn);
 			let (appended, shipped) = (self.log.last_appended(), self.log.shipped());
 			if let Some((position, lsn)) = pending.quiet(place, appended, shipped) {
 				let db = self.db.lock().await;
@@ -185,19 +212,11 @@ impl SourceFeed {
 		// The resume point is known before the log has the changes, so a shipment right after the append
 		// finds it (the pending lock is held across the append; `on_shipped` waits for it).
 		let mut pending = self.pending.lock().await;
-		let before = pending.0.insert(last, (body.position, body.lsn));
-		if let Err(e) = self.log.append(events).await {
-			match before {
-				Some(was) => {
-					pending.0.insert(last, was);
-				}
-				None => {
-					pending.0.remove(&last);
-				}
-			}
-			return Err(Refused::Bad(e.to_string()));
-		}
-		Ok(())
+		let place = (body.position.to_string(), body.lsn);
+		pending
+			.append(&self.log, events, last, place)
+			.await
+			.map_err(|e| Refused::Bad(e.to_string()))
 	}
 
 	/// Save the resume point of the newest position now in object storage.
@@ -248,7 +267,7 @@ mod tests {
 	use super::{Refused, check_push};
 	use crate::event::{Event, Op, Position, Source};
 
-	fn change(lsn: u64, seq: u32, n: i64) -> Event {
+	pub(super) fn change(lsn: u64, seq: u32, n: i64) -> Event {
 		let p = Position::new(lsn, seq);
 		Event {
 			id: Event::make_id("src:m", p),
