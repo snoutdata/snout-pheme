@@ -212,6 +212,10 @@ The file names the two ends, each with a kind and its settings from the table ab
 - It copies the tables you name and follows their changes. It only makes outgoing connections, listens on nothing
   and keeps nothing on disk. Its place is saved in the destination, in the table `pheme.place`, in the same
   transaction as the rows.
+- Add a table to `tables` and start it again: the others go on, and the new one is copied beside them and joins them once it has
+  caught up. Until then it has a row of its own in `pheme.place`, which also says why if it cannot be copied. It is read by a second
+  reader of the binlog, whose id is made from `server_id`; `added_server_id` names another.
+- `snout-pheme check /config/settings.json` says first what would stop any of them.
 - Passwords are files of their own. `ca_file` names the authority that signed MySQL's certificate; a public one, and
   Amazon's for RDS and Aurora, are known without it. Both connections
   always use TLS, so there is no `tls`.

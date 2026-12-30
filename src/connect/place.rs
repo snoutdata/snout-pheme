@@ -66,6 +66,8 @@ const BEGUN_OFTEN: i32 = 3;
 pub const PREPARED_MOST: usize = 2000;
 const OPEN_WITHIN: Duration = Duration::from_secs(90);
 const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+/// Docker kills what has not ended 10 seconds after it was asked to.
+const LETS_GO_WITHIN: Duration = Duration::from_secs(5);
 
 /// What the target needs once; the login may make it, or the owner does.
 pub fn setup_sql() -> String {
@@ -195,6 +197,27 @@ impl Target {
 		tokio::time::timeout(ANSWER_WITHIN, said)
 			.await
 			.map_err(|_| PlaceError::Lost("the target did not answer in 30 seconds".to_string()))?
+	}
+
+	/// This run ends, and holds no place any more: the next one need not wait until its hold runs out. A transaction it was
+	/// writing is waited for, by its place's row, or never moves the place.
+	pub async fn let_go(&self) -> Result<(), PlaceError> {
+		let gone = async {
+			let client = dial(&self.config, &self.host, self.port)
+				.await
+				.map_err(PlaceError::Lost)?;
+			client
+				.execute(
+					"update pheme.place set held_until = clock_timestamp() where holder = $1",
+					&[&self.holder],
+				)
+				.await
+				.map_err(|e| lost(&e))
+				.map(|_| ())
+		};
+		tokio::time::timeout(LETS_GO_WITHIN, gone)
+			.await
+			.map_err(|_| PlaceError::Lost("the target did not answer in 5 seconds".to_string()))?
 	}
 
 	/// A second connection, for what is said while the door's own is inside a transaction.

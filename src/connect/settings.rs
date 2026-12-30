@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::json;
+use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api_types::ConnectorSpec;
 use crate::connect::mysql::MySqlSource;
@@ -135,7 +136,20 @@ impl Settings {
 
 /// Copy, then follow, for good. Only a setting that cannot work comes back.
 pub async fn run(settings: Settings) -> Result<(), String> {
-	source_of(settings)?.run().await;
+	let source = source_of(settings)?;
+	let target = source.target();
+	let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+	tokio::select! {
+		() = source.run() => {}
+		_ = term.recv() => {}
+		_ = tokio::signal::ctrl_c() => {}
+	}
+	// Whatever it was writing is cut off, as by a kill, and its connections with it.
+	if let Some(target) = target
+		&& let Err(e) = target.let_go().await
+	{
+		tracing::warn!(error = %e, "stopped without letting go of its place: the next start waits up to a minute for it");
+	}
 	Ok(())
 }
 

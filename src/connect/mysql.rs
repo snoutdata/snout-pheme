@@ -298,7 +298,9 @@ impl From<Misfit> for Stop {
 impl From<LinkError> for Stop {
 	fn from(e: LinkError) -> Stop {
 		match e {
-			LinkError::Lost(why) | LinkError::Refused(_, why) => Stop::Retry(why),
+			LinkError::Lost(why) | LinkError::Held(why) | LinkError::Refused(_, why) => {
+				Stop::Retry(why)
+			}
 			LinkError::Stopped(why) => Stop::Stopped(why),
 		}
 	}
@@ -610,16 +612,26 @@ impl MySqlSource {
 		})
 	}
 
+	/// The project that keeps its place, when that is where it is kept.
+	pub fn target(&self) -> Option<Target> {
+		match &self.home {
+			Home::Place(target) => Some((**target).clone()),
+			Home::Core(_) => None,
+		}
+	}
+
 	/// For good: a failure is retried with backoff; a stop waits for a person.
 	pub async fn run(mut self) {
 		let mut attempts = 0;
+		let mut joined = false;
 		loop {
 			let started = Instant::now();
-			let ended = self.run_once().await;
+			let ended = self.run_once(std::mem::take(&mut joined)).await;
 			self.meets_nobody();
 			let reason = match ended {
 				Ok(Ended::Joined) if self.joins.is_some() => return,
 				Ok(Ended::Joined) => {
+					joined = true;
 					attempts = 0;
 					continue;
 				}
@@ -742,10 +754,20 @@ impl MySqlSource {
 			.flatten()
 	}
 
-	async fn run_once(&mut self) -> Result<Ended, Stop> {
+	/// `joined`: the run before this one ended so.
+	async fn run_once(&mut self, joined: bool) -> Result<Ended, Stop> {
 		self.server = None;
 		self.steps.within(STEP_WITHIN);
-		let mut link = self.home.link(&self.id).await?;
+		let mut link = match self.home.link(&self.id).await {
+			Err(e) => {
+				if matches!(e, LinkError::Held(_)) {
+					// It copies the added tables too, once this program lets go of them.
+					self.added.clear();
+				}
+				return Err(e.into());
+			}
+			Ok(link) => link,
+		};
 		let mut conn = self.connect().await?;
 		if let Err(stop) = check_binlog(&mut conn, &self.settings.database).await {
 			return Err(match stop {
@@ -783,6 +805,9 @@ impl MySqlSource {
 			self.same_server(p)?;
 		}
 		self.split(&mut link, &mut conn, saved.as_ref()).await?;
+		if joined && let Some(p) = self.goes_on(&mut link, saved.as_ref()).await? {
+			return self.follow(&mut link, p, saved_lsn).await;
+		}
 		let now = self.load_tables(&mut conn, &BTreeMap::new()).await?;
 		let route = self.route(&link);
 		if let Some(p) = &saved

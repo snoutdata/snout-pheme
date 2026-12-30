@@ -267,12 +267,13 @@ impl MySqlSource {
 		}
 		let mut rows: Vec<Row> = Vec::new();
 		for (name, place) in door.beside().await.map_err(LinkError::from)? {
-			let place = place.map(serde_json::from_value).transpose().map_err(|e| {
-				Stop::Stopped(format!(
-					"the place of {name} in pheme.place does not read ({e})"
-				))
-			})?;
-			rows.push((name, place));
+			match place.map(serde_json::from_value).transpose() {
+				Ok(place) => rows.push((name, place)),
+				// Left as it is. If an added table has it, that one stops there and says so.
+				Err(e) => {
+					tracing::warn!(connector = %self.id, row = %name, error = %e, "a place beside this one does not read")
+				}
+			}
 		}
 		// A first copy that is not done copies them all.
 		let running = saved.filter(|p| !p.copying).map(|p| &p.tables);
@@ -321,6 +322,32 @@ impl MySqlSource {
 		self.added.set(rounds);
 		self.added.gone = held;
 		self.next_added(conn).await
+	}
+
+	/// Right after a join, the place to follow from. This run of the program has looked at every table of it already, each
+	/// by its own source, and both followed their ALTERs up to there: asked again, a server far away would keep all of them
+	/// waiting, some questions a table.
+	pub(super) async fn goes_on(
+		&mut self,
+		link: &mut Link,
+		saved: Option<&BinlogPosition>,
+	) -> Result<Option<BinlogPosition>, Stop> {
+		let (Some(p), Link::Place(door)) = (saved, link) else {
+			return Ok(None);
+		};
+		let reads = &self.settings.tables;
+		if p.copying
+			|| p.tables.len() != reads.len()
+			|| !reads.iter().all(|t| p.tables.contains_key(t))
+		{
+			return Ok(None);
+		}
+		door.tie(&self.settings.database, reads, &p.keys, false)
+			.await
+			.map_err(LinkError::from)?;
+		self.note = super::nulled_said(&p.nulled);
+		self.live().await;
+		Ok(Some(p.clone()))
 	}
 
 	/// The rows of no more use, once whoever held them is silent.

@@ -22,8 +22,9 @@ pub enum Link {
 impl From<PlaceError> for LinkError {
 	fn from(e: PlaceError) -> LinkError {
 		match e {
-			// Held is tried again: the other program may have gone.
-			PlaceError::Lost(why) | PlaceError::Held(why) => LinkError::Lost(why),
+			PlaceError::Lost(why) => LinkError::Lost(why),
+			// Tried again: the other program may have gone.
+			PlaceError::Held(why) => LinkError::Held(why),
 			PlaceError::Displaced(why) | PlaceError::Stopped(why) => LinkError::Stopped(why),
 		}
 	}

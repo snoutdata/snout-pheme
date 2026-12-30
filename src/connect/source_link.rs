@@ -22,6 +22,8 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 pub enum LinkError {
 	/// The connection is gone, and with it the certainty that the core holds what it answered for.
 	Lost(String),
+	/// Another program holds the source's place.
+	Held(String),
 	/// The core answered, and took nothing: the same call may be made again on this connection.
 	Refused(u16, String),
 	/// It needs a person: the same call would never succeed.
