@@ -59,7 +59,24 @@ impl Door {
 	/// This source's place and that of the added tables, made one: `one` says of the two what it is, or why it cannot be.
 	/// Both rows are locked first, always in the same order, and both have to be of the openings that saved them, so neither
 	/// moves until this ends and nobody else's place is taken. Then the added tables' row is gone.
+	///
+	/// Both sources stand still for it, so it ends within a time of its own. What became of it then, the next opening reads.
 	pub async fn join(
+		&mut self,
+		added: &str,
+		epoch: i64,
+		one: impl FnOnce(Value, Value) -> Result<Value, String>,
+	) -> Result<Result<(), String>, PlaceError> {
+		tokio::time::timeout(ANSWER_WITHIN, self.join_now(added, epoch, one))
+			.await
+			.unwrap_or_else(|_| {
+				Err(PlaceError::Lost(
+					"the target did not answer in 30 seconds".to_string(),
+				))
+			})
+	}
+
+	async fn join_now(
 		&mut self,
 		added: &str,
 		epoch: i64,

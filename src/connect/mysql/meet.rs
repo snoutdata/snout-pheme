@@ -4,7 +4,11 @@
 //! where it is if it is past it, and then the main source reads on to there. Each saves its place where it stops.
 //!
 //! This only brings them together. Whether they are at one place is asked of the two saved places, in the transaction that
-//! makes them one (`Door::join`): a fault here costs a meeting, not a change.
+//! makes them one (`Door::join`), so a fault in who waits for whom, and when, costs a meeting.
+//!
+//! **Not so `Reader::is_at`.** The place that is saved is the one it says yes to, and that transaction believes it: a yes
+//! too early leaves changes out for good, one too late brings them twice. Three builds with such a fault each failed
+//! `it-private-added.sh` that way. Whoever changes it, or what makes `between` true in `follow.rs`, runs all of its steps.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,6 +167,7 @@ impl Meet {
 	fn turn(&self, turn: impl FnOnce(&Step) -> Option<Step>) -> bool {
 		self.step.send_if_modified(|step| match turn(step) {
 			Some(next) => {
+				tracing::debug!(step = ?next, "the two sources");
 				*step = next;
 				true
 			}
