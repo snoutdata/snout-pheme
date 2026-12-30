@@ -53,6 +53,9 @@ pub struct MySql {
 	pub tables: Vec<String>,
 	/// Of this program alone among everything that reads the server's binlog.
 	pub server_id: u32,
+	/// For the second reader, which copies tables added later until they join the others. Without it, one is made from `server_id`.
+	#[serde(default)]
+	pub added_server_id: Option<u32>,
 	/// `stop` (the default) or `null`.
 	#[serde(default = "zero_dates")]
 	pub zero_dates: String,
@@ -108,6 +111,15 @@ impl Settings {
 					.to_string(),
 			);
 		}
+		if mysql
+			.added_server_id
+			.is_some_and(|id| id == 0 || id == mysql.server_id)
+		{
+			return Err(
+				"source.added_server_id must be a number above 0 that no other reader of this MySQL uses, source.server_id among them"
+					.to_string(),
+			);
+		}
 		let schema = cluster
 			.schema_map
 			.get(&mysql.database)
@@ -152,7 +164,7 @@ fn source_of(settings: Settings) -> Result<MySqlSource, String> {
 	let spec: ConnectorSpec = serde_json::from_value(json!({
 		"id": settings.name, "kind": "mysql", "role": "source", "pipeline": settings.name,
 		"settings": { "host": mysql.host, "port": mysql.port, "database": mysql.database, "tables": mysql.tables,
-			"server_id": mysql.server_id, "zero_dates": mysql.zero_dates, "skip_columns": mysql.skip_columns },
+			"server_id": mysql.server_id, "added_server_id": mysql.added_server_id, "zero_dates": mysql.zero_dates, "skip_columns": mysql.skip_columns },
 		"secret": { "username": mysql.username, "password": password(&mysql.password_file)? },
 	}))
 	.map_err(|e| e.to_string())?;

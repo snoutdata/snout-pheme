@@ -55,12 +55,17 @@ impl MySqlSource {
 		// The tied tables are copied whole from this snapshot, or were by an earlier try: with rows of two moments, a change
 		// read again would have a parent take its children along, or point to one that is gone.
 		let was_tied: Vec<String> = unfinished.as_ref().map_or(Vec::new(), |p| p.tied.clone());
-		let new: Vec<String> = foreign
-			.tied
-			.iter()
-			.filter(|t| !was_tied.contains(t))
-			.cloned()
-			.collect();
+		let new: Vec<String> = match &unfinished {
+			// Beside running tables every added one begins empty: nobody knows of rows that are there already whether MySQL
+			// still has them.
+			None if self.joins.is_some() => tables.keys().cloned().collect(),
+			_ => foreign
+				.tied
+				.iter()
+				.filter(|t| !was_tied.contains(t))
+				.cloned()
+				.collect(),
+		};
 		let snapshot = BinlogPosition {
 			file: file.clone(),
 			pos,
@@ -128,6 +133,7 @@ impl MySqlSource {
 				tied_from,
 				begun: 0,
 				part: None,
+				joins: self.joins.as_ref().map(|j| j.main.clone()),
 			},
 		};
 		if at.copy_try > COPY_TRIES {
@@ -161,9 +167,15 @@ impl MySqlSource {
 					lsn: format!("{before:016X}"),
 					events: Vec::new(),
 				};
-				door.claim(&self.settings.database, &body, &new, &again)
-					.await
-					.map_err(LinkError::from)?;
+				door.claim(
+					&self.settings.database,
+					&body,
+					&new,
+					&again,
+					self.joins.is_some(),
+				)
+				.await
+				.map_err(LinkError::from)?;
 			}
 			_ => self.save(link, &at, before).await?,
 		}

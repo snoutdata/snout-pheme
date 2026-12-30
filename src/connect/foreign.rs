@@ -211,6 +211,59 @@ pub fn look(
 	(Foreign { keys, tied }, problems)
 }
 
+/// Of a source's keys that change rows by themselves, those between an added table (`own`) and another of the copy, each said
+/// as the reason why that table cannot be added to the copy `main`.
+pub fn acts_across(
+	main: &str,
+	own: &[String],
+	others: &[String],
+	source: &[ForeignKey],
+) -> Vec<String> {
+	let keys = across(own, others, source).into_iter().filter(|k| k.acts());
+	keys.map(|key| {
+	let added = if own.contains(&key.child) {
+		&key.child
+	} else {
+		&key.parent
+	};
+	format!(
+		"{} has the foreign key {} to {}: MySQL changes its rows with their parent's and does not write that to the binlog, so the two have to be \
+		 copied together from the beginning. {added} cannot be added to a copy that runs. Take it out of the tables, or make a new first copy of them \
+		 all: stop this program, empty them all in the project, delete the row {main} in pheme.place and start it again. Until then the other tables go on",
+		key.child, key.name, key.parent
+	)
+	})
+	.collect()
+}
+
+/// The keys between a table of `own` and one of `others`.
+pub fn across<'a>(
+	own: &[String],
+	others: &[String],
+	keys: &'a [ForeignKey],
+) -> Vec<&'a ForeignKey> {
+	let between = |a: &String, b: &String| own.contains(a) && others.contains(b);
+	keys.iter()
+		.filter(|k| between(&k.child, &k.parent) || between(&k.parent, &k.child))
+		.collect()
+}
+
+/// What to do about such a key in the project. `whole`: the key as Postgres writes it down.
+pub fn tied_across(key: &ForeignKey, schema: &str, whole: &str) -> String {
+	let (table, name) = (
+		format!("{}.{}", quote_ident(schema), quote_ident(&key.child)),
+		quote_ident(&key.name),
+	);
+	let whole = whole.trim_end().trim_end_matches("NOT VALID").trim_end();
+	format!(
+		"in the project, {} has the foreign key {} to {}. Until an added table has caught up with the others, it is at another moment than they are, \
+		 so a row could be refused for a parent that is on its way. Drop the key now: alter table {table} drop constraint {name}; then start this \
+		 program again. Once the table is live, add it back: alter table {table} add constraint {name} {whole} not valid; and then: \
+		 alter table {table} validate constraint {name}. The other tables go on",
+		key.child, key.name, key.parent
+	)
+}
+
 /// The tables by name, but each after its parents; `None` for a circle.
 fn parents_first(tables: &[String], keys: &[&ForeignKey]) -> Option<Vec<String>> {
 	let mut waits: BTreeMap<&String, BTreeSet<&String>> =
@@ -233,6 +286,43 @@ fn parents_first(tables: &[String], keys: &[&ForeignKey]) -> Option<Vec<String>>
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_key_between_an_added_table_and_a_running_one() {
+		let (own, others) = (names(&["lines"]), names(&["orders", "users"]));
+		let quiet = key("lines", "orders", "RESTRICT", "NO ACTION");
+		let within = key("orders", "users", "CASCADE", "NO ACTION");
+		assert_eq!(
+			acts_across("shop", &own, &others, &[quiet.clone(), within.clone()]),
+			Vec::<String>::new()
+		);
+		for acts in [
+			key("lines", "orders", "CASCADE", "a"),
+			key("orders", "lines", "a", "SET NULL"),
+		] {
+			let said = acts_across("shop", &own, &others, &[within.clone(), acts]).remove(0);
+			assert!(
+				said.contains("lines cannot be added to a copy that runs"),
+				"{said}"
+			);
+			assert!(
+				said.contains("delete the row shop in pheme.place"),
+				"{said}"
+			);
+		}
+
+		let there = [within, quiet.clone()];
+		assert_eq!(across(&own, &others, &there), [&quiet]);
+		let whole = "FOREIGN KEY (p) REFERENCES public.orders(id) DEFERRABLE NOT VALID";
+		let said = tied_across(&quiet, "public", whole);
+		for statement in [
+			"alter table \"public\".\"lines\" drop constraint \"lines_fk\";",
+			"alter table \"public\".\"lines\" add constraint \"lines_fk\" FOREIGN KEY (p) REFERENCES public.orders(id) DEFERRABLE not valid;",
+			"alter table \"public\".\"lines\" validate constraint \"lines_fk\".",
+		] {
+			assert!(said.contains(statement), "{said}");
+		}
+	}
 
 	fn key(child: &str, parent: &str, on_delete: &str, on_update: &str) -> ForeignKey {
 		ForeignKey {

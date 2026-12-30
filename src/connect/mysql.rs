@@ -59,6 +59,7 @@ use crate::connect::source_link::LinkError;
 use crate::connect::steps::Steps;
 use crate::event::{Event, Op, Position, Source, now_micros, rfc3339_micros};
 use crate::limit;
+use added::{Added, Joins};
 use page::{
 	Copied, IndexPart, IndexRow, Key, KeyPart, after_key, check_count, key_of, page_key,
 	passed_over,
@@ -98,7 +99,7 @@ const STEADY: Duration = Duration::from_secs(60);
 /// The longest a query of a first copy is taken to be at work: one page, or a look at all of a table's keys.
 const STEP_WITHIN: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Settings {
 	host: String,
 	#[serde(default = "default_port")]
@@ -120,6 +121,9 @@ struct Settings {
 	/// (`authority.rs`).
 	#[serde(default)]
 	ca_certificate: Option<String>,
+	/// The id of the second reader, which copies added tables (`added.rs`). Without it, one is made.
+	#[serde(default)]
+	added_server_id: Option<u32>,
 }
 
 fn none_as_empty<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
@@ -143,7 +147,7 @@ fn default_port() -> u16 {
 	3306
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Secret {
 	username: String,
 	password: String,
@@ -194,6 +198,9 @@ pub struct BinlogPosition {
 	/// How much of the transaction after this place the stored log has already.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub part: Option<Part>,
+	/// Of tables that were added to a copy that runs: the source they are to join (`added.rs`).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub joins: Option<String>,
 }
 
 /// A transaction too large to hold goes to the core as it is read, its end not known yet: its changes are at the place
@@ -512,6 +519,19 @@ pub struct MySqlSource {
 	note: Option<String>,
 	/// Told while it is not following: then it asks the core every few seconds.
 	pub steps: Steps,
+	/// The tables of the settings. `settings.tables` are those this run reads: the others were added since, and are copied
+	/// beside it.
+	named: Vec<String>,
+	added: Added,
+	/// Only a source of added tables has it.
+	joins: Option<Joins>,
+}
+
+/// How a run that did not fail ended.
+enum Ended {
+	Stream,
+	/// Its place and that of the added tables are one now.
+	Joined,
 }
 
 impl MySqlSource {
@@ -557,6 +577,9 @@ impl MySqlSource {
 		Ok(MySqlSource {
 			node: format!("src:{}", spec.id),
 			id: spec.id.clone(),
+			named: settings.tables.clone(),
+			added: Added::default(),
+			joins: None,
 			settings,
 			secret,
 			home,
@@ -592,8 +615,15 @@ impl MySqlSource {
 		let mut attempts = 0;
 		loop {
 			let started = Instant::now();
-			let reason = match self.run_once().await {
-				Ok(()) => Stop::Retry("the binlog stream ended".to_string()),
+			let ended = self.run_once().await;
+			self.meets_nobody();
+			let reason = match ended {
+				Ok(Ended::Joined) if self.joins.is_some() => return,
+				Ok(Ended::Joined) => {
+					attempts = 0;
+					continue;
+				}
+				Ok(Ended::Stream) => Stop::Retry("the binlog stream ended".to_string()),
 				Err(stop) => stop,
 			};
 			if started.elapsed() > STEADY {
@@ -610,9 +640,17 @@ impl MySqlSource {
 				}
 				Stop::Stopped(e) => {
 					let e = match self.home {
-						Home::Place(_) => for_settings_file(&e),
+						Home::Place(_) => match &self.joins {
+							Some(_) => self.for_added(&e),
+							None => for_settings_file(&e),
+						},
 						Home::Core(_) => e,
 					};
+					if let Some(joins) = &self.joins {
+						joins.meet.stop();
+					}
+					// They have nothing to join now, and may be another program's.
+					self.added.clear();
 					tracing::error!(connector = %self.id, error = %e, "the MySQL source stopped");
 					// Said again now and then: a core that restarts has forgotten it.
 					loop {
@@ -694,19 +732,17 @@ impl MySqlSource {
 
 	/// The listed table a binlog name means.
 	fn listed(&self, schema: &str, table: &str) -> Option<String> {
+		self.among(&self.settings.tables, schema, table)
+	}
+
+	fn among(&self, tables: &[String], schema: &str, table: &str) -> Option<String> {
 		let same = |a: &str, b: &str| a == b || (self.fold && a.to_lowercase() == b.to_lowercase());
 		same(schema, &self.settings.database)
-			.then(|| {
-				self.settings
-					.tables
-					.iter()
-					.find(|t| same(t, table))
-					.cloned()
-			})
+			.then(|| tables.iter().find(|t| same(t, table)).cloned())
 			.flatten()
 	}
 
-	async fn run_once(&mut self) -> Result<(), Stop> {
+	async fn run_once(&mut self) -> Result<Ended, Stop> {
 		self.server = None;
 		self.steps.within(STEP_WITHIN);
 		let mut link = self.home.link(&self.id).await?;
@@ -728,7 +764,6 @@ impl MySqlSource {
 			});
 		}
 		self.fold = folds(&mut conn).await?;
-		let now = self.load_tables(&mut conn, &BTreeMap::new()).await?;
 		let place = link.position().await?;
 		// A finished copy's place was saved with its rows' lsn, a little past the position's own: what follows is
 		// after both, or it would be a step back.
@@ -747,6 +782,8 @@ impl MySqlSource {
 		if let Some(p) = &saved {
 			self.same_server(p)?;
 		}
+		self.split(&mut link, &mut conn, saved.as_ref()).await?;
+		let now = self.load_tables(&mut conn, &BTreeMap::new()).await?;
 		let route = self.route(&link);
 		if let Some(p) = &saved
 			&& p.route != route
@@ -765,6 +802,7 @@ impl MySqlSource {
 		}
 		let copying = saved.as_ref().is_none_or(|p| p.copying);
 		self.fed(&link, &now, copying).await?;
+		self.apart(&link, &mut conn).await?;
 		self.steps.within(STEP_WITHIN);
 		let foreign = self.foreign(&mut link, &mut conn, &now, copying).await?;
 		let start = match saved {
@@ -911,6 +949,16 @@ impl MySqlSource {
 		conn: &mut Conn,
 		tables: &BTreeMap<String, Table>,
 	) -> Result<Vec<ForeignKey>, Stop> {
+		self.acting_keys_of(conn, tables, &self.settings.tables)
+			.await
+	}
+
+	async fn acting_keys_of(
+		&self,
+		conn: &mut Conn,
+		tables: &BTreeMap<String, Table>,
+		names: &[String],
+	) -> Result<Vec<ForeignKey>, Stop> {
 		type KeyRow = (
 			String,
 			String,
@@ -940,10 +988,10 @@ impl MySqlSource {
 		};
 		let mut keys: BTreeMap<(String, String), ForeignKey> = BTreeMap::new();
 		for (name, child, from, schema, parent, to, on_delete, on_update) in rows {
-			let Some(child) = self.listed(database, &child) else {
+			let Some(child) = self.among(names, database, &child) else {
 				continue;
 			};
-			let parent = self.listed(&schema, &parent).unwrap_or_else(|| {
+			let parent = self.among(names, &schema, &parent).unwrap_or_else(|| {
 				if schema == *database {
 					parent
 				} else {
@@ -1591,9 +1639,11 @@ impl MySqlSource {
 	}
 }
 
+mod added;
 pub mod check;
 mod copy;
 mod follow;
+mod meet;
 mod page;
 mod rights;
 

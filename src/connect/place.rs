@@ -161,6 +161,14 @@ impl Target {
 		})
 	}
 
+	/// The same database, for another source of this program's.
+	pub fn named(&self, source: &str) -> Target {
+		Target {
+			source: source.to_string(),
+			..self.clone()
+		}
+	}
+
 	/// Take the source's place, or be told who has it.
 	pub async fn open(&self) -> Result<Door, PlaceError> {
 		tokio::time::timeout(OPEN_WITHIN, self.take())
@@ -491,12 +499,14 @@ impl Door {
 	/// `again` are emptied, and the place says whose they are. The one place where this program removes rows it was not told to by
 	/// MySQL, so what may be emptied is read there: the saved place's own tables, while it says their copy is not done.
 	/// Never `cascade`: Postgres refuses when a table not named here points to one of them.
+	/// `added`: these tables join a copy that runs, whatever ties them.
 	pub async fn claim(
 		&mut self,
 		database: &str,
 		body: &SourceEvents,
 		new: &[String],
 		again: &[String],
+		added: bool,
 	) -> Result<(), PlaceError> {
 		self.usable()?;
 		let schema = self.schema(database);
@@ -537,8 +547,8 @@ impl Door {
 				.client
 				.query_opt(
 					"select source from pheme.place where source <> $1 and position -> 'route' ->> 'schema' = $2 \
-					 and position -> 'tied' ?| $3::text[] limit 1",
-					&[&self.source, &schema, &names],
+					 and (position -> 'tied' ?| $3::text[] or $4 and position -> 'tables' ?| $3::text[]) limit 1",
+					&[&self.source, &schema, &names, &added],
 				)
 				.await
 				.map_err(|e| lost(&e))?;
@@ -549,6 +559,14 @@ impl Door {
 				)));
 			}
 			let filled = self.filled(&new).await?;
+			if !filled.is_empty() && added {
+				return Err(PlaceError::Stopped(format!(
+					"{} already {} rows in the project, and a table that is added to a running copy has to be empty: which of those rows MySQL still has is not known. \
+					 Nothing was changed, and the other tables go on. Empty it there, and start this program again",
+					filled.join(", "),
+					if filled.len() == 1 { "has" } else { "have" }
+				)));
+			}
 			if !filled.is_empty() {
 				return Err(PlaceError::Stopped(format!(
 					"{} already {} rows in the project. Foreign keys tie it to other tables of this copy, and such tables have to be empty before their first copy. Nothing was changed. Empty them there if their rows may go, and start this program again",
@@ -960,6 +978,7 @@ fn displaced(source: &str) -> PlaceError {
 	))
 }
 
+mod join;
 pub mod look;
 
 #[cfg(test)]

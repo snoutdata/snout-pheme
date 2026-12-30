@@ -105,6 +105,9 @@ pub(super) fn source(zero_dates: &str) -> MySqlSource {
 		fold: false,
 		note: None,
 		steps: Steps::default(),
+		named: Vec::new(),
+		added: Added::default(),
+		joins: None,
 	}
 }
 

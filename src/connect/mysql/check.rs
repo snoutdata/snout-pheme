@@ -16,6 +16,8 @@ pub struct Checked {
 	/// The tables whose columns were read. None read is never a pass.
 	pub tables: usize,
 	pub asked: usize,
+	/// Those that a copy which runs does not have yet.
+	pub added: Vec<String>,
 	pub found: Found,
 }
 
@@ -32,9 +34,16 @@ impl Checked {
 		for n in &self.found.notes {
 			out.push_str(&format!("MAY STOP  {n}\n"));
 		}
+		if !self.added.is_empty() {
+			out.push_str(&format!(
+				"ADDED     {}: copied beside the tables that run already, which go on\n",
+				self.added.join(", ")
+			));
+		}
 		let end = match (self.passed(), self.tables) {
 			(true, _) => "The copy can start",
 			(false, 0) => "No table was looked at, so this says nothing about the copy",
+			(false, _) if !self.added.is_empty() => "As it is, not all of it would be copied",
 			(false, _) => "The copy would stop",
 		};
 		out.push_str(&format!(
@@ -95,7 +104,20 @@ impl MySqlSource {
 		let schema = target.schema_of(&database);
 		let begun = target.begun(look).await.map_err(project)?;
 		found.problems.extend(begun.problem);
-		if begun.copying && !may_lock(&mut conn, &database).await? {
+		// A copy that runs: its tables go on, and the others are copied beside it (`added.rs`).
+		let runs = |t: &String| begun.tables.is_empty() || begun.tables.contains(t);
+		let (running, added): (Vec<String>, Vec<String>) = match begun.copying {
+			true => (names.clone(), Vec::new()),
+			false => names.iter().cloned().partition(runs),
+		};
+		if running.is_empty() {
+			found.problems.push(format!(
+				"none of these tables is one that the copy {} has. Give the copy of others another name",
+				self.id
+			));
+		}
+		let to_copy = |t: &String| begun.copying || added.contains(t);
+		if names.iter().any(to_copy) && !may_lock(&mut conn, &database).await? {
 			found.problems.push(format!(
 				"the login {0} may not lock the tables of {database}, which the first copy does for a moment. Run there: grant select, lock tables on {1}.* to '{0}'@'%'",
 				self.secret.username, quote(&database)
@@ -126,7 +148,7 @@ impl MySqlSource {
 				&ours,
 				theirs.get(name),
 				&look.login,
-				begun.copying,
+				to_copy(name),
 			);
 			found.problems.extend(more.problems);
 			found.notes.extend(more.notes);
@@ -153,8 +175,44 @@ impl MySqlSource {
 		let source = self.every_acting_key(&mut conn, &tables).await?;
 		found.problems.extend(self.keys_left_out(&source));
 		let there = look.keys(&schema).await.map_err(project)?;
-		let (foreign, problems) = foreign::look(&names, &source, &there, &schema, begun.copying);
+		let across = foreign::across(&added, &running, &source);
+		let within: Vec<_> = source
+			.iter()
+			.filter(|k| !across.contains(k))
+			.cloned()
+			.collect();
+		let (foreign, problems) = foreign::look(&running, &within, &there, &schema, begun.copying);
 		found.problems.extend(problems);
+		if !added.is_empty() {
+			let (_, problems) = foreign::look(&added, &within, &there, &schema, true);
+			found.problems.extend(problems);
+			found
+				.problems
+				.extend(foreign::acts_across(&self.id, &added, &running, &source));
+			// Of one that is refused for MySQL's own key, the project's key is not the matter.
+			let refused = |k: &&foreign::ForeignKey| {
+				let acts = across.iter().filter(|a| a.acts());
+				let mut ends = acts.flat_map(|a| [&a.child, &a.parent]);
+				ends.any(|t| added.contains(t) && (*t == k.child || *t == k.parent))
+			};
+			let tied = foreign::across(&added, &running, &there);
+			for key in tied.into_iter().filter(|k| !refused(k)) {
+				let whole = look.definition(&schema, key).await.map_err(project)?;
+				found
+					.problems
+					.push(foreign::tied_across(key, &schema, &whole));
+			}
+			let new: Vec<String> = added
+				.iter()
+				.filter(|t| !begun.beside.contains(t) && theirs.get(*t).is_some_and(|t| t.writes))
+				.cloned()
+				.collect();
+			for t in look.filled(&schema, &new).await.map_err(project)? {
+				found.problems.push(format!(
+					"{t}: it has rows in the project already, and a table that is added to a copy that runs has to be empty. Empty it there"
+				));
+			}
+		}
 		if !begun.known {
 			let seen: Vec<String> = foreign
 				.tied
@@ -171,6 +229,7 @@ impl MySqlSource {
 			database,
 			tables: read,
 			asked: names.len(),
+			added,
 			found,
 		})
 	}

@@ -1,5 +1,6 @@
 //! The binlog, from the place on, for as long as it lasts.
 
+use super::meet::{LOOKS, Next, Reader, Spot};
 use super::*;
 
 /// Committed transactions on their way to the project, in order, and the place after the last of them.
@@ -214,7 +215,7 @@ impl MySqlSource {
 		link: &mut Link,
 		start: BinlogPosition,
 		saved_lsn: u64,
-	) -> Result<(), Stop> {
+	) -> Result<Ended, Stop> {
 		let mut waiting = Waiting::default();
 		let ended = self.follow_on(link, start, saved_lsn, &mut waiting).await;
 		if let Err(Stop::Stopped(_)) = &ended
@@ -232,7 +233,7 @@ impl MySqlSource {
 		start: BinlogPosition,
 		saved_lsn: u64,
 		waiting: &mut Waiting,
-	) -> Result<(), Stop> {
+	) -> Result<Ended, Stop> {
 		let mut conn = self.connect().await?;
 		conn.query_drop(format!("set @master_heartbeat_period = {HEARTBEAT_NANOS}"))
 			.await?;
@@ -298,6 +299,59 @@ impl MySqlSource {
 					self.live().await;
 				}
 				noted_at = Instant::now();
+				if self.added.is_idle() {
+					let mut conn = self.connect().await?;
+					self.next_added(&mut conn).await?;
+				}
+				self.tidy(link).await?;
+			}
+			let meet = self.meets();
+			if let Some(meet) = &meet {
+				let now = Reader {
+					at: Spot {
+						file: here.file.clone(),
+						pos: here.pos,
+					},
+					read_to,
+					between: !first_file
+						&& here.file_time.is_some()
+						&& !open && payload_end.is_none()
+						&& pending.is_empty()
+						&& large.is_none() && here.part.is_none()
+						&& here
+							.tied_from
+							.is_none_or(|from| here.lsn().is_some_and(|at| at > from)),
+				};
+				let next = match &self.joins {
+					Some(_) => meet.added_next(&now),
+					None => meet.main_next(&now),
+				};
+				match next {
+					Next::ReadOn => {}
+					Next::Near => {
+						// Asked again: a key may have come since the copy began.
+						let mut conn = self.connect().await?;
+						self.apart(link, &mut conn).await?;
+						meet.near();
+					}
+					Next::Stand(spot) => {
+						here.pos = spot.pos;
+						above = above.max(here.numbered()?);
+						self.send_waiting(link, waiting, &mut sent, &mut sent_lsn)
+							.await?;
+						self.push(link, (&sent, sent_lsn), (&here, above), Vec::new())
+							.await?;
+						sent = here.clone();
+						sent_lsn = above;
+						if self.stand(link, meet, &spot).await? {
+							return Ok(Ended::Joined);
+						}
+						sent_at = Instant::now();
+						asked_at = Instant::now();
+						heard_at = Instant::now();
+						continue;
+					}
+				}
 			}
 			// Transactions already here go together, where the place is kept with the rows: the first quiet moment sends them.
 			if too_large
@@ -313,6 +367,8 @@ impl MySqlSource {
 			}
 			let quiet = if waiting.to.is_some() {
 				GATHER_QUIET
+			} else if meet.is_some() {
+				LOOKS
 			} else {
 				ASK_CORE_EVERY
 			};
@@ -338,7 +394,7 @@ impl MySqlSource {
 			};
 			heard_at = Instant::now();
 			let Some(event) = next else {
-				return Ok(());
+				return Ok(Ended::Stream);
 			};
 			let event = event?;
 			let header = event.header();

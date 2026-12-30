@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use tokio_postgres::Client;
 
-use super::{ANSWER_WITHIN, Door, PlaceError, Target, keys_in, lost, setup_sql};
+use super::{ANSWER_WITHIN, Door, PlaceError, Target, join, keys_in, lost, setup_sql};
 use crate::connect::fit::{Sample, TheirColumn, Theirs};
 use crate::connect::foreign::ForeignKey;
 use crate::connect::quote_ident;
@@ -49,6 +49,10 @@ pub struct Begun {
 	pub copying: bool,
 	/// It has a place there.
 	pub known: bool,
+	/// The tables of that place.
+	pub tables: Vec<String>,
+	/// Those of the places beside it: added to it, and not one with it yet.
+	pub beside: Vec<String>,
 	pub problem: Option<String>,
 }
 
@@ -127,7 +131,26 @@ impl Target {
 			false => None,
 		};
 		let position: Option<Value> = saved.and_then(|row| row.get(0));
+		let tables = |p: &Value| -> Vec<String> {
+			let of = p.get("tables").and_then(Value::as_object);
+			of.map_or(Vec::new(), |t| t.keys().cloned().collect())
+		};
+		let mut beside = Vec::new();
+		if position.is_some() {
+			let rows = look
+				.client
+				.query(join::BESIDE_SQL, &[&self.source])
+				.await
+				.map_err(|e| lost(&e))?;
+			beside.extend(
+				rows.iter()
+					.filter_map(|r| r.get::<_, Option<Value>>(1))
+					.flat_map(|p| tables(&p)),
+			);
+		}
 		Ok(Begun {
+			tables: position.as_ref().map(tables).unwrap_or_default(),
+			beside,
 			copying: position
 				.as_ref()
 				.is_none_or(|p| p.get("copying") == Some(&Value::Bool(true))),
@@ -181,6 +204,10 @@ impl Look {
 
 	pub async fn keys(&self, schema: &str) -> Result<Vec<ForeignKey>, PlaceError> {
 		keys_in(&self.client, schema).await
+	}
+
+	pub async fn definition(&self, schema: &str, key: &ForeignKey) -> Result<String, PlaceError> {
+		join::definition_in(&self.client, schema, key).await
 	}
 
 	/// Which of the samples their type refuses, by Postgres's own reading of a text as that type.

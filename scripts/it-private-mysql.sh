@@ -179,9 +179,11 @@ midway() {
 	stop; free "$1"; ! grep -q 'first copy done' "$work/$1.log" || fail "$1 was not killed midway"
 }
 
+. "$here/it-private-added.sh"
 for s in "${steps[@]}"; do
 	echo "== $s"
 	case "$s" in
+	added*) "step_$s" ;;
 	tls)
 		pair t1
 		settings noca localhost "" t1
@@ -506,7 +508,7 @@ SQL
 		pg -c "delete from s3p where id = 7000"; stop; free s3; kept "followed"
 		cp "$work/s3.json" "$work/s3.was"
 		settings s3 localhost "$ca" s3p; start s3; says s3 'not the ones this copy began with'; stop; free s3; kept "a table taken out"
-		pair s3x; settings s3 localhost "$ca" s3c,s3p,s3x; : >"$work/s3.log"; start s3; says s3 'was added to this source'; stop; free s3; kept "a table added"
+		pair s3x; settings s3 localhost "$ca" s3c,s3p,s3x; : >"$work/s3.log"; start s3; says s3 'the added tables have joined'; same s3x; stop; free s3; kept "a table added"
 		sed 's/"name": "s3"/"name": "s3new"/' "$work/s3.was" >"$work/s3new.json"; start s3new; says s3new 'copies into these tables already'; stop; kept "another name"
 		pg -c "create table was as select * from pheme.place where source = 's3'; delete from pheme.place where source in ('s3', 's3new')"
 		start s3new; says s3new 'already have rows in the project'; stop; kept "another name, the old one's place deleted"
