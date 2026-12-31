@@ -2,17 +2,18 @@
 # Pheme started from a settings file, end to end on this machine: MySQL 8.0 with a certificate from an authority made
 # here, Postgres 19 as the project, owned by a login that is no superuser, and Pheme as a debug build. Triggers in MySQL journal every change, triggers in Postgres every
 # change that arrives, and the two journals are compared, change by change, with the final rows.
-#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points latin1 skip check rights narrowed hiccup reader remove added addedjoining addedjoined addedkills addedmysql addedproject addedlarge addedrefused addedpair addedalter addedsecond addedodd addedstop addedmeet addedsilent]
+#   bash scripts/it-private-mysql.sh [tls changes second gone resume lost far cascade owned refused points latin1 skip check rights narrowed hiccup reader added addedjoining addedjoined addedkills addedmysql addedproject addedlarge addedrefused addedpair addedalter addedsecond addedodd addedstop addedmeet addedsilent remove]
 # PHEME_ROUTER=<a snout-lepis image>: the program reaches Postgres through that router over TLS, its certificate checked, as it
 # does a project; a router restarts in the middle too.
 # PHEME_BIN=<another debug build>: to see that a build with a fault in it does not pass.
+# `remove` stays the last one: it takes the program's login away.
 # The steps `added*` are in it-private-added.sh. Five only when named: addedback (it needs PHEME_OLD, a build of 0.1.6), addedsmall (STACK_TARGET, a Linux build), and addedmany, addedwide
 # and addedfar, which measure how long the running tables wait.
 # Containers pheme-private-<pid>-*, removed after. Without a router the program's Postgres connection has no TLS (a debug build's switch).
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; stack="$(cd "$here/.." && pwd)"
 . "$stack/scripts/absent.sh"
-steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points latin1 skip check rights narrowed hiccup reader remove added addedjoining addedjoined addedkills addedmysql addedproject addedlarge addedrefused addedpair addedalter addedsecond addedodd addedstop addedmeet addedsilent); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
+steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(tls changes second gone resume lost far cascade owned refused points latin1 skip check rights narrowed hiccup reader added addedjoining addedjoined addedkills addedmysql addedproject addedlarge addedrefused addedpair addedalter addedsecond addedodd addedstop addedmeet addedsilent remove); [ $# -gt 0 ] || [ -z "${PHEME_ROUTER:-}" ] || steps=(door "${steps[@]}")
 run="pheme-private-$$"; work="$(mktemp -d "${TMPDIR:-/tmp}/pheme-private.XXXXXX")"; pheme=; first=; far=
 export PHEME_TEST_PRIVATE_DESTINATIONS=1
 cleanup() {
