@@ -111,6 +111,8 @@ its API. The integration tests run on Postgres 19.
 The publication must be called `snout_pheme` and hold the same tables as the configuration below. A table
 without a primary key needs `REPLICA IDENTITY FULL`.
 
+If your database has a standby that can take over, name the standby's slot in `synchronized_standby_slots`.
+
 **2. Start the core.** Its settings are environment variables:
 
 | Variable | What it is |
